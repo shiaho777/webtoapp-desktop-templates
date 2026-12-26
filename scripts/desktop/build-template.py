@@ -19,10 +19,16 @@ elif system == "Linux" and cpu == "x86_64":
     key = "LINUX_X64"
 else:
     raise SystemExit(f"Unsupported template host: {system} {cpu}")
+flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
+if flags is None:
+    flags = "\x1f".join(os.environ.get("RUSTFLAGS", "").split())
+remap = f"--remap-path-prefix={Path.home()}=/build"
+environment = {**os.environ, "CARGO_TARGET_DIR": str(target),
+               "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(filter(None, (flags, remap)))}
 subprocess.run(
     ["cargo", "build", "--manifest-path", "desktop-shell/Cargo.toml", "--locked", "--release"],
     cwd=root,
-    env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+    env=environment,
     check=True,
 )
 binary = target / "release" / ("wta-desktop.exe" if system == "Windows" else "wta-desktop")
