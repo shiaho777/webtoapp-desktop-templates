@@ -1,0 +1,20 @@
+{
+  "release": "v2.0.0",
+  "templates": {
+    "MACOS_ARM64": {
+      "bytes": 6783776,
+      "compressed": 2165060,
+      "sha256": "28eb038d47d3d1832eee3b30fe5c94f0680c2d5779eb7f1c9ac5ff354848f42e"
+    },
+    "WINDOWS_X64": {
+      "bytes": 7669248,
+      "compressed": 2247467,
+      "sha256": "15f54a31ad8fc450721ae919b5bf96c1aaf2a71849cf6e32e995b3bdbd11695c"
+    },
+    "LINUX_X64": {
+      "bytes": 6912192,
+      "compressed": 2286520,
+      "sha256": "92623503117730291a646ce3884e5a847eabacf080384394414cb366ffd69219"
+    }
+  }
+}
