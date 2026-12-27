@@ -520,6 +520,25 @@ mod network_cache {
     }
 }
 
+struct MenuKey(Option<String>);
+
+#[tauri::command]
+fn page_action(
+    window: tauri::WebviewWindow,
+    key: tauri::State<'_, MenuKey>,
+    token: String,
+    action: String,
+) -> Result<(), ()> {
+    if window.label() != "main" || key.0.as_deref() != Some(token.as_str()) {
+        return Err(());
+    }
+    match action.as_str() {
+        "clear" => window.clear_all_browsing_data().map_err(|_| ()),
+        "exit" => window.close().map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
     let Some((config, key)) = access::read(&root)? else {
@@ -550,6 +569,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Invalid desktop project identity or schema".into());
     }
     route::start(&mut project)?;
+    let mut menu_key = None;
+    if project.page["modules"]
+        .as_array()
+        .is_some_and(|modules| modules.iter().any(|m| m["id"] == "builtin-page-menu"))
+    {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 32];
+        ring::rand::SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| "Missing randomness")?;
+        menu_key = Some(hex::encode(bytes));
+        project.page["menuKey"] = serde_json::json!(menu_key);
+    }
     #[cfg(target_os = "linux")]
     if project.anti_capture {
         gtk::glib::set_prgname(Some("io.webtoapp.protected"));
@@ -601,78 +633,81 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let scripts = initialization(&target, &project)?;
     let icon = tauri::image::Image::from_path(root.join("icon.png"))?;
-    let builder = tauri::Builder::default().setup(move |app| {
-        let name = project.name.clone();
-        if project
-            .user_agent
-            .as_ref()
-            .is_some_and(|ua| ua.chars().any(char::is_control))
-        {
-            return Err("Invalid user agent".into());
-        }
-        let project = std::sync::Arc::new(project);
-        let mut builder = configure_window(
-            WebviewWindowBuilder::new(app, "main", target),
-            app.handle().clone(),
-            project.clone(),
-        );
-        for script in scripts {
-            builder = builder.initialization_script(script);
-        }
-        let window = builder
-            .title(name.clone())
-            .inner_size(1060.0, 720.0)
-            .fullscreen(project.fullscreen)
-            .icon(icon)?
-            .on_document_title_changed(move |window, title| {
-                if !title.is_empty() {
-                    if let Err(error) = window.set_title(&format!("{name} — {title}")) {
-                        eprintln!("Window title: {error}");
-                    }
-                }
-            })
-            .build()?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            #[cfg(target_os = "linux")]
-            if project.anti_capture {
-                privacy::protect(&window)?;
+    let builder = tauri::Builder::default()
+        .manage(MenuKey(menu_key))
+        .invoke_handler(tauri::generate_handler![page_action])
+        .setup(move |app| {
+            let name = project.name.clone();
+            if project
+                .user_agent
+                .as_ref()
+                .is_some_and(|ua| ua.chars().any(char::is_control))
+            {
+                return Err("Invalid user agent".into());
             }
-            #[cfg(target_os = "linux")]
-            let autoplay = project.autoplay;
-            #[cfg(target_os = "linux")]
-            let storage = project.dom_storage;
-            let allowed = !project.block_popups && project.java_script;
-            #[cfg(target_os = "linux")]
-            let persistent =
-                project.persist_cookies && !project.fresh_session && project.url.is_some();
-            window.with_webview(move |platform| {
-                #[cfg(target_os = "macos")]
-                unsafe {
-                    let view = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
-                    view.configuration()
-                        .preferences()
-                        .setJavaScriptCanOpenWindowsAutomatically(allowed);
+            let project = std::sync::Arc::new(project);
+            let mut builder = configure_window(
+                WebviewWindowBuilder::new(app, "main", target),
+                app.handle().clone(),
+                project.clone(),
+            );
+            for script in scripts {
+                builder = builder.initialization_script(script);
+            }
+            let window = builder
+                .title(name.clone())
+                .inner_size(1060.0, 720.0)
+                .fullscreen(project.fullscreen)
+                .icon(icon)?
+                .on_document_title_changed(move |window, title| {
+                    if !title.is_empty() {
+                        if let Err(error) = window.set_title(&format!("{name} — {title}")) {
+                            eprintln!("Window title: {error}");
+                        }
+                    }
+                })
+                .build()?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                #[cfg(target_os = "linux")]
+                if project.anti_capture {
+                    privacy::protect(&window)?;
                 }
                 #[cfg(target_os = "linux")]
-                {
-                    use webkit2gtk::{SettingsExt, WebViewExt};
-                    if persistent {
-                        network_cache::watch(&platform.inner());
+                let autoplay = project.autoplay;
+                #[cfg(target_os = "linux")]
+                let storage = project.dom_storage;
+                let allowed = !project.block_popups && project.java_script;
+                #[cfg(target_os = "linux")]
+                let persistent =
+                    project.persist_cookies && !project.fresh_session && project.url.is_some();
+                window.with_webview(move |platform| {
+                    #[cfg(target_os = "macos")]
+                    unsafe {
+                        let view = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
+                        view.configuration()
+                            .preferences()
+                            .setJavaScriptCanOpenWindowsAutomatically(allowed);
                     }
-                    if let Some(settings) = platform.inner().settings() {
-                        settings.set_javascript_can_open_windows_automatically(allowed);
-                        settings.set_media_playback_requires_user_gesture(!autoplay);
-                        settings.set_enable_html5_local_storage(storage);
+                    #[cfg(target_os = "linux")]
+                    {
+                        use webkit2gtk::{SettingsExt, WebViewExt};
+                        if persistent {
+                            network_cache::watch(&platform.inner());
+                        }
+                        if let Some(settings) = platform.inner().settings() {
+                            settings.set_javascript_can_open_windows_automatically(allowed);
+                            settings.set_media_playback_requires_user_gesture(!autoplay);
+                            settings.set_enable_html5_local_storage(storage);
+                        }
                     }
-                }
-            })?;
-        }
-        if project.zoom != 10000 {
-            window.set_zoom(f64::from(project.zoom) / 10000.0)?;
-        }
-        Ok(())
-    });
+                })?;
+            }
+            if project.zoom != 10000 {
+                window.set_zoom(f64::from(project.zoom) / 10000.0)?;
+            }
+            Ok(())
+        });
     #[cfg(target_os = "linux")]
     builder.build(context)?.run(network_cache::handle);
     #[cfg(not(target_os = "linux"))]

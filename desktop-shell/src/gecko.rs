@@ -114,6 +114,8 @@ pub fn launch(
         "zoom": project.zoom, "fullscreen": project.fullscreen,
         "zoomEnabled": project.zoom_enabled, "blockPopups": project.block_popups,
         "downloads": project.downloads, "cleartextHosts": project.cleartext_hosts,
+        "protect":project.anti_capture, "privateDownloads":project.private_downloads,
+        "menuKey": project.page["menuKey"],
         "local": project.entry.is_some(), "background": project.background
     });
     let mut prefs = json!({
@@ -131,6 +133,13 @@ pub fn launch(
         "browser.shell.checkDefaultBrowser": false,
         "media.autoplay.default": if project.autoplay {0} else {1},
         "network.proxy.type": 5,
+        "network.proxy.no_proxies_on": "localhost, 127.0.0.1, ::1",
+        "browser.sessionstore.resume_from_crash": false,
+        "browser.formfill.enable": !ephemeral,
+        "browser.cache.offline.enable": project.cache_enabled && !ephemeral,
+        "network.dns.disablePrefetch": project.proxy.is_some(),
+        "network.prefetch-next": project.proxy.is_none(),
+        "network.http.speculative-parallel-limit": if project.proxy.is_some() {0} else {6},
         "network.cookie.cookieBehavior": if project.third_party_cookies {0} else {1},
         "dom.security.https_only_mode": false,
         "general.useragent.override": project.user_agent
@@ -156,19 +165,28 @@ pub fn launch(
         }
     }
     fs::write(profile.join("user.js"), source)?;
-    let config = profile.join("webtoapp.json");
+    let launch_dir = tempfile::Builder::new().prefix("wta-launch-").tempdir()?;
+    let config = launch_dir.path().join("webtoapp.json");
     fs::write(&config, serde_json::to_vec(&options)?)?;
     let mut command = Command::new(exe);
     command
+        .env("WEBTOAPP_LAUNCH", &config)
         .arg("-app")
         .arg(root.join("gecko/application.ini"))
         .arg("-no-remote")
         .arg("-profile")
         .arg(&profile);
+    #[cfg(target_os = "linux")]
+    if project.anti_capture {
+        command
+            .env("MOZ_APP_REMOTINGNAME", "io.webtoapp.protected")
+            .arg("--name")
+            .arg("io.webtoapp.protected");
+    }
     #[cfg(target_os = "windows")]
     command.arg("-wait-for-browser");
     let status = command.status();
-    fs::remove_file(config)?;
+    launch_dir.close()?;
     if !status?.success() {
         return Err("Firefox failed to run the project".into());
     }

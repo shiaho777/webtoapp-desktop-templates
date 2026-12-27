@@ -16,7 +16,7 @@ The runtime supports explicit popup and download policies, private sessions, and
 
 ## Building
 
-With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v7.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
+With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v9.1.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
 
 ## Runtime schema 9
 
@@ -35,3 +35,6 @@ Schema 9 supports offline activation and protected projects. The local prompt op
 Schema 9 supports authenticated HTTP and SOCKS5, PAC routing, host filtering and signed online activation. Proxy secrets and remote verification settings require a password-protected project. HTTPS verification requires a P-256 signature and a fresh nonce on every launch. The PAC evaluator runs in a separate QuickJS context with bounded memory and execution time. Supported directives are DIRECT, PROXY, HTTP and SOCKS5. Hosts with restricted network access should use trusted PAC sources only.
 
 On niri, add the contents of the exported webtoapp-protected.kdl to the active compositor configuration. Protected GTK windows use the app ID io.webtoapp.protected. The rule applies to automatic screenshots and screencasts. The interactive screenshot UI can still capture a user-selected area. X11 clients cannot exclude their window from an arbitrary screen reader.
+
+
+Version 9.1.0 uses matching Android builder assets and the schema 9 envelope. PAC scripts can use dnsResolve, isResolvable, isInNet with hostnames, dnsResolveEx and isResolvableEx. Lookups run through the system resolver within a per-decision time and query budget. The profile launcher hands Gecko a short-lived configuration outside the persistent profile. On Wayland, the unlock window and protected Firefox window share the same app ID as protected GTK webviews. Use the exported niri rule or the supplied Lua window rule for Hyprland versions with Lua configuration. The compositor determines which capture paths are covered.

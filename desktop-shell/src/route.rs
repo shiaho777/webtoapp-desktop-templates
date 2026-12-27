@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Read, Write},
     net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
@@ -48,16 +48,87 @@ fn domain_match(host: &str, pattern: &str) -> bool {
         || (pattern.starts_with('.') && (host.ends_with(pattern) || host == &pattern[1..]))
 }
 
+fn resolve(name: String, timeout: Duration) -> String {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    if name.len() > 254 || timeout.is_zero() {
+        return String::new();
+    }
+    if let Ok(address) = name.parse::<IpAddr>() {
+        return address.to_string();
+    }
+    if name.trim_end_matches('.').split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    }) {
+        return String::new();
+    }
+    if ACTIVE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 16).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return String::new();
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if thread::Builder::new()
+        .spawn(move || {
+            let mut addresses = Vec::new();
+            if let Ok(items) = (name.as_str(), 0).to_socket_addrs() {
+                for address in items.take(64) {
+                    let address = address.ip().to_string();
+                    if !addresses.contains(&address) {
+                        addresses.push(address);
+                    }
+                }
+            }
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            let _ = tx.send(addresses.join(";"));
+        })
+        .is_err()
+    {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        return String::new();
+    }
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
 fn pac(script: &str, url: &str, host: &str) -> io::Result<String> {
     let runtime = rquickjs::Runtime::new().map_err(|_| invalid())?;
     runtime.set_memory_limit(16 * 1024 * 1024);
     runtime.set_max_stack_size(384 * 1024);
     let start = Instant::now();
+    let waited = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let elapsed = waited.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        start.elapsed() > Duration::from_millis(120)
+        start
+            .elapsed()
+            .saturating_sub(Duration::from_micros(elapsed.load(Ordering::Relaxed)))
+            > Duration::from_millis(120)
     })));
     let ctx = rquickjs::Context::full(&runtime).map_err(|_| invalid())?;
     ctx.with(|ctx| {
+        let mut answers = HashMap::<String, String>::new();
+        let lookup = rquickjs::function::MutFn::new(move |query: String| {
+            let name = query.to_ascii_lowercase();
+            if let Some(answer) = answers.get(&name) {
+                return answer.clone();
+            }
+            if name.len() > 254 || answers.len() >= 12 {
+                return String::new();
+            }
+            let before = Instant::now();
+            let remaining = Duration::from_secs(3).saturating_sub(start.elapsed());
+            let result = resolve(name.clone(), remaining.min(Duration::from_secs(2)));
+            waited.fetch_add(before.elapsed().as_micros() as u64, Ordering::Relaxed);
+            answers.insert(name, result.clone());
+            result
+        });
+        ctx.globals()
+            .set("__pacLookup", rquickjs::Function::new(ctx.clone(), lookup)?)?;
         ctx.eval::<(), _>(include_str!("pac.js"))?;
         ctx.eval::<(), _>(script)?;
         let func: rquickjs::Function = ctx.globals().get("FindProxyForURL")?;

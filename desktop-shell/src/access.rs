@@ -30,6 +30,8 @@ struct Envelope {
     activation: bool,
     remember: bool,
     remote: bool,
+    #[serde(default)]
+    protected: bool,
     salt: String,
     slots: Vec<String>,
     labels: Vec<String>,
@@ -211,22 +213,33 @@ fn prompt(lock: Envelope) -> Result<(), Box<dyn Error>> {
     let mut ctx = tauri::generate_context!();
     ctx.config_mut().identifier = lock.id.clone();
     ctx.package_info_mut().name = lock.name.clone();
-    let display = serde_json::json!({"labels":lock.labels,"name":lock.name,"password":lock.password,"activation":lock.activation});
+    let display = serde_json::json!({"protected":lock.protected,"labels":lock.labels,"name":lock.name,"password":lock.password,"activation":lock.activation});
     let html = include_str!("access.html")
         .replace("__MODEL__", &display.to_string().replace('<', "\\u003c"));
     ctx.set_assets(Box::new(Page(html)));
     let title = lock.name.clone();
+    #[cfg(target_os = "linux")]
+    let protected = lock.protected;
+    #[cfg(target_os = "linux")]
+    if protected {
+        gtk::glib::set_prgname(Some("io.webtoapp.protected"));
+    }
     tauri::Builder::default()
         .manage(lock)
         .invoke_handler(tauri::generate_handler![unlock])
         .setup(move |app| {
-            WebviewWindowBuilder::new(app, "access", WebviewUrl::App("index.html".into()))
-                .inner_size(456., 480.)
-                .center()
-                .title(format!("{title} — WebToApp"))
-                .incognito(true)
-                .resizable(false)
-                .build()?;
+            let _window =
+                WebviewWindowBuilder::new(app, "access", WebviewUrl::App("index.html".into()))
+                    .inner_size(456., 480.)
+                    .center()
+                    .title(format!("{title} — WebToApp"))
+                    .incognito(true)
+                    .resizable(false)
+                    .build()?;
+            #[cfg(target_os = "linux")]
+            if protected {
+                super::privacy::protect(&_window)?;
+            }
             Ok(())
         })
         .run(ctx)?;
