@@ -1,0 +1,7 @@
+[[permission]]
+identifier = "allow-page-action"
+commands.allow = ["page_action"]
+
+[[permission]]
+identifier = "allow-unlock"
+commands.allow = ["unlock"]

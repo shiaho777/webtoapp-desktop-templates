@@ -228,6 +228,11 @@ fn prompt(lock: Envelope) -> Result<(), Box<dyn Error>> {
         .manage(lock)
         .invoke_handler(tauri::generate_handler![unlock])
         .setup(move |app| {
+            app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("desktop-unlock")
+                    .window("access")
+                    .permission("allow-unlock"),
+            )?;
             let _window =
                 WebviewWindowBuilder::new(app, "access", WebviewUrl::App("index.html".into()))
                     .inner_size(456., 480.)

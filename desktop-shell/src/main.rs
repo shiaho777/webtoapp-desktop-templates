@@ -637,6 +637,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         .manage(MenuKey(menu_key))
         .invoke_handler(tauri::generate_handler![page_action])
         .setup(move |app| {
+            if app.state::<MenuKey>().0.is_some() {
+                let capability = tauri::ipc::CapabilityBuilder::new("desktop-page-menu")
+                    .window("main")
+                    .permission("allow-page-action");
+                let capability = if let WebviewUrl::External(url) = &target {
+                    capability
+                        .local(false)
+                        .remote(format!("{}/*", url.origin().ascii_serialization()))
+                } else {
+                    capability
+                };
+                app.add_capability(capability)?;
+            }
             let name = project.name.clone();
             if project
                 .user_agent
