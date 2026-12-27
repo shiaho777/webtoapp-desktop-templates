@@ -26,6 +26,8 @@ struct Project {
     fresh_session: bool,
     persist_cookies: bool,
     resume_last_page: bool,
+    floating_back: bool,
+    overscroll: bool,
     background: Option<[u8; 3]>,
     refresh_seconds: Option<u32>,
     show_countdown: bool,
@@ -110,6 +112,69 @@ window.addEventListener('scroll', () => {{
 }}, {{passive:true}});
 window.addEventListener('load', save, {{once:true}});
 window.addEventListener('pagehide', save);"#)));
+    }
+    if !project.overscroll {
+        scripts.push(scoped(
+            r#"document.addEventListener('DOMContentLoaded', () => {
+  document.documentElement.style.setProperty('overscroll-behavior', 'none', 'important');
+}, {once:true});"#,
+        ));
+    }
+    if project.floating_back {
+        scripts.push(scoped(
+            r#"const firstUrl = location.href;
+const nav = window.navigation;
+const button = document.createElement('button');
+button.type = 'button';
+button.textContent = '←';
+const language = navigator.language.split('-')[0];
+button.setAttribute('aria-label', ({zh:'返回',ar:'رجوع',pt:'Voltar',es:'Atrás',fr:'Retour',de:'Zurück',ru:'Назад',ja:'戻る',ko:'뒤로'})[language] || 'Back');
+button.style.cssText = 'all:initial;position:fixed;top:16px;left:16px;z-index:2147483647;cursor:pointer;background:rgba(0,0,0,.78);color:white;border-radius:50%;font:22px/40px system-ui;text-align:center;width:40px;height:40px;transition:opacity .25s';
+let fade;
+const show = () => {
+  clearTimeout(fade);
+  button.style.opacity = '1';
+};
+const dim = () => {
+  clearTimeout(fade);
+  fade = setTimeout(() => {
+    if (!button.matches(':hover,:focus-visible')) button.style.opacity = '.35';
+  }, 3000);
+};
+const canReturn = () => typeof nav?.canGoBack === 'boolean' ? nav.canGoBack :
+  history.length > 1 && (!startedHere || firstUrl !== location.href);
+const startedHere = history.length === 1;
+const update = () => {
+  if (!canReturn()) {
+    button.remove();
+    clearTimeout(fade);
+  } else if (!button.isConnected && document.documentElement) {
+    document.documentElement.append(button);
+    show();
+    dim();
+  }
+};
+button.addEventListener('click', event => {
+  event.stopPropagation();
+  if (canReturn()) history.back();
+});
+button.addEventListener('pointerenter', show);
+button.addEventListener('pointerleave', dim);
+button.addEventListener('focus', () => { show(); button.style.outline = '2px solid Highlight'; });
+button.addEventListener('blur', () => { dim(); button.style.outline = 'none'; });
+if (nav && typeof nav.canGoBack === 'boolean') {
+  nav.addEventListener('currententrychange', update);
+} else {
+  const push = history.pushState;
+  history.pushState = function(...args) {
+    const result = Reflect.apply(push, this, args);
+    update();
+    return result;
+  };
+}
+document.addEventListener('DOMContentLoaded', update, {once:true});
+for (const name of ['pageshow','popstate','hashchange']) window.addEventListener(name, update);"#,
+        ));
     }
     for script in &project.scripts {
         let function = format!("function() {{\n{}\n}}", script.code);
@@ -293,10 +358,78 @@ fn runtime_path() -> Result<PathBuf, Box<dyn Error>> {
     Ok(folder.join("runtime"))
 }
 
+#[cfg(target_os = "linux")]
+mod network_cache {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    use webkit2gtk::{
+        URIRequestExt, URIResponseExt, WebContext, WebResourceExt, WebView, WebViewExt,
+    };
+
+    thread_local! {
+        static PENDING: RefCell<Option<(WebContext, Instant)>> = const { RefCell::new(None) };
+    }
+
+    pub fn watch(view: &WebView) {
+        if view.is_ephemeral() {
+            return;
+        }
+        view.connect_resource_load_started(|view, resource, request| {
+            if request.http_method().as_deref() != Some("GET") {
+                return;
+            }
+            let Some(context) = view.context() else {
+                return;
+            };
+            resource.connect_finished(move |resource| {
+                let Some(response) = resource.response() else {
+                    return;
+                };
+                if response.status_code() != 200 {
+                    return;
+                }
+                let Some(headers) = response.http_headers() else {
+                    return;
+                };
+                let policy = headers.list("Cache-Control").unwrap_or_default();
+                if policy
+                    .split(',')
+                    .any(|value| value.trim().eq_ignore_ascii_case("no-store"))
+                {
+                    return;
+                }
+                PENDING.with(|pending| {
+                    pending.replace(Some((context.clone(), Instant::now())));
+                });
+            });
+        });
+    }
+
+    pub fn handle(app: &tauri::AppHandle, event: tauri::RunEvent) {
+        if let tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } = event
+        {
+            if let Some((context, finished)) = PENDING.with(RefCell::take) {
+                let remaining = Duration::from_millis(1250).saturating_sub(finished.elapsed());
+                if !remaining.is_zero() {
+                    api.prevent_exit();
+                    let app = app.clone();
+                    webkit2gtk::glib::timeout_add_local_once(remaining, move || {
+                        drop(context);
+                        app.exit(0);
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
     let project: Project = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    if project.schema != 5
+    if project.schema != 6
+        || (!project.java_script && (project.floating_back || !project.overscroll))
         || (project.resume_last_page
             && (!project.java_script || !project.persist_cookies || project.fresh_session))
         || !(2500..=50000).contains(&project.zoom)
@@ -332,62 +465,70 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let scripts = initialization(&target, &project)?;
     let icon = tauri::image::Image::from_path(root.join("icon.png"))?;
-    tauri::Builder::default()
-        .setup(move |app| {
-            let name = project.name.clone();
-            if project
-                .user_agent
-                .as_ref()
-                .is_some_and(|ua| ua.chars().any(char::is_control))
-            {
-                return Err("Invalid user agent".into());
-            }
-            let project = std::sync::Arc::new(project);
-            let mut builder = configure_window(
-                WebviewWindowBuilder::new(app, "main", target),
-                app.handle().clone(),
-                project.clone(),
-            );
-            for script in scripts {
-                builder = builder.initialization_script(script);
-            }
-            let window = builder
-                .title(name.clone())
-                .inner_size(1060.0, 720.0)
-                .icon(icon)?
-                .on_document_title_changed(move |window, title| {
-                    if !title.is_empty() {
-                        if let Err(error) = window.set_title(&format!("{name} — {title}")) {
-                            eprintln!("Window title: {error}");
-                        }
+    let builder = tauri::Builder::default().setup(move |app| {
+        let name = project.name.clone();
+        if project
+            .user_agent
+            .as_ref()
+            .is_some_and(|ua| ua.chars().any(char::is_control))
+        {
+            return Err("Invalid user agent".into());
+        }
+        let project = std::sync::Arc::new(project);
+        let mut builder = configure_window(
+            WebviewWindowBuilder::new(app, "main", target),
+            app.handle().clone(),
+            project.clone(),
+        );
+        for script in scripts {
+            builder = builder.initialization_script(script);
+        }
+        let window = builder
+            .title(name.clone())
+            .inner_size(1060.0, 720.0)
+            .icon(icon)?
+            .on_document_title_changed(move |window, title| {
+                if !title.is_empty() {
+                    if let Err(error) = window.set_title(&format!("{name} — {title}")) {
+                        eprintln!("Window title: {error}");
                     }
-                })
-                .build()?;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            {
-                let allowed = !project.block_popups && project.java_script;
-                window.with_webview(move |platform| {
-                    #[cfg(target_os = "macos")]
-                    unsafe {
-                        let view = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
-                        view.configuration()
-                            .preferences()
-                            .setJavaScriptCanOpenWindowsAutomatically(allowed);
+                }
+            })
+            .build()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let allowed = !project.block_popups && project.java_script;
+            #[cfg(target_os = "linux")]
+            let persistent =
+                project.persist_cookies && !project.fresh_session && project.url.is_some();
+            window.with_webview(move |platform| {
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    let view = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
+                    view.configuration()
+                        .preferences()
+                        .setJavaScriptCanOpenWindowsAutomatically(allowed);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    use webkit2gtk::{SettingsExt, WebViewExt};
+                    if persistent {
+                        network_cache::watch(&platform.inner());
                     }
-                    #[cfg(target_os = "linux")]
-                    {
-                        use webkit2gtk::{SettingsExt, WebViewExt};
-                        if let Some(settings) = platform.inner().settings() {
-                            settings.set_javascript_can_open_windows_automatically(allowed);
-                        }
+                    if let Some(settings) = platform.inner().settings() {
+                        settings.set_javascript_can_open_windows_automatically(allowed);
                     }
-                })?;
-            }
-            if project.zoom != 10000 {
-                window.set_zoom(f64::from(project.zoom) / 10000.0)?;
-            }
-            Ok(())
-        })
-        .run(context)?;
+                }
+            })?;
+        }
+        if project.zoom != 10000 {
+            window.set_zoom(f64::from(project.zoom) / 10000.0)?;
+        }
+        Ok(())
+    });
+    #[cfg(target_os = "linux")]
+    builder.build(context)?.run(network_cache::handle);
+    #[cfg(not(target_os = "linux"))]
+    builder.run(context)?;
     Ok(())
 }
