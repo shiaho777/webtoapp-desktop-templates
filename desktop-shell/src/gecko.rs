@@ -151,13 +151,16 @@ pub fn launch(exe: &Path, root: &Path, project: &Project) -> Result<(), Box<dyn 
     fs::write(profile.join("user.js"), source)?;
     let config = profile.join("webtoapp.json");
     fs::write(&config, serde_json::to_vec(&options)?)?;
-    let status = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("-app")
         .arg(root.join("gecko/application.ini"))
         .arg("-no-remote")
         .arg("-profile")
-        .arg(&profile)
-        .status();
+        .arg(&profile);
+    #[cfg(target_os = "windows")]
+    command.arg("-wait-for-browser");
+    let status = command.status();
     fs::remove_file(config)?;
     if !status?.success() {
         return Err("Firefox failed to run the project".into());
