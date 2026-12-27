@@ -122,7 +122,8 @@ window.addEventListener('pagehide', save);"#)));
     }
     if project.floating_back {
         scripts.push(scoped(
-            r#"const firstUrl = location.href;
+            r#"const entries = [location.href];
+let position = 0;
 const nav = window.navigation;
 const button = document.createElement('button');
 button.type = 'button';
@@ -141,9 +142,8 @@ const dim = () => {
     if (!button.matches(':hover,:focus-visible')) button.style.opacity = '.35';
   }, 3000);
 };
-const canReturn = () => typeof nav?.canGoBack === 'boolean' ? nav.canGoBack :
-  history.length > 1 && (!startedHere || firstUrl !== location.href);
-const startedHere = history.length === 1;
+const previousDocument = history.length > 1 && typeof nav?.canGoBack !== 'boolean';
+const canReturn = () => nav?.canGoBack || previousDocument || position > 0;
 const update = () => {
   if (!canReturn()) {
     button.remove();
@@ -162,18 +162,39 @@ button.addEventListener('pointerenter', show);
 button.addEventListener('pointerleave', dim);
 button.addEventListener('focus', () => { show(); button.style.outline = '2px solid Highlight'; });
 button.addEventListener('blur', () => { dim(); button.style.outline = 'none'; });
-if (nav && typeof nav.canGoBack === 'boolean') {
-  nav.addEventListener('currententrychange', update);
-} else {
-  const push = history.pushState;
-  history.pushState = function(...args) {
-    const result = Reflect.apply(push, this, args);
+for (const method of ['pushState','replaceState']) {
+  const original = history[method];
+  history[method] = function(...args) {
+    const result = Reflect.apply(original, this, args);
+    if (method === 'pushState') {
+      entries.splice(position + 1);
+      if (entries.length >= history.length) entries.shift();
+      position = entries.length;
+    }
+    entries[position] = location.href;
     update();
     return result;
   };
 }
+const traverse = () => {
+  const url = location.href;
+  if (position > 0 && entries[position - 1] === url) position--;
+  else if (entries[position + 1] === url) position++;
+  else if (entries.includes(url)) position = entries.lastIndexOf(url);
+  else {
+    entries.splice(position + 1);
+    entries.push(url);
+    position++;
+  }
+  update();
+};
+nav?.addEventListener('currententrychange', update);
 document.addEventListener('DOMContentLoaded', update, {once:true});
-for (const name of ['pageshow','popstate','hashchange']) window.addEventListener(name, update);"#,
+window.addEventListener('pageshow', update);
+window.addEventListener('popstate', traverse);
+window.addEventListener('hashchange', () => {
+  if (entries[position] !== location.href) traverse();
+});"#,
         ));
     }
     for script in &project.scripts {

@@ -14,7 +14,7 @@ Schema 6 supports explicit popup and download policies, private sessions, and cl
 
 ## Building
 
-With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v6.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
+With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v6.0.1` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
 
 ## Runtime schema 5
 
