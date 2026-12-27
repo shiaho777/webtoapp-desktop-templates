@@ -3891,10 +3891,12 @@ dependencies = [
 name = "wta-desktop"
 version = "0.1.0"
 dependencies = [
+ "objc2-web-kit",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "webkit2gtk",
 ]
 
 [[package]]

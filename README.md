@@ -10,9 +10,11 @@ Generic Tauri runtimes for WebToApp. The release contains three gzip-compressed 
 
 The Android builder supplies a project-specific icon, metadata and the website or local assets. These blank executables require a matching runtime directory and cannot run standalone. The macOS executable is unsigned so the builder can sign the completed application bundle.
 
+Schema 4 supports explicit popup and download policies, private sessions, and click-to-pause refresh countdowns. Downloads are saved under the system Downloads folder. Click the timer a second time to resume with the remaining time.
+
 ## Building
 
-With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v3.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
+With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v4.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
 
 ## Runtime schema 3
 

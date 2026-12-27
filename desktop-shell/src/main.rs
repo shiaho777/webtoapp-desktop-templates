@@ -6,7 +6,8 @@ use std::error::Error;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
-use tauri::{Assets, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::webview::{DownloadEvent, NewWindowResponse};
+use tauri::{Assets, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -22,6 +23,7 @@ struct Project {
     url: Option<String>,
     block_popups: bool,
     downloads: bool,
+    fresh_session: bool,
     background: Option<[u8; 3]>,
     refresh_seconds: Option<u32>,
     show_countdown: bool,
@@ -61,6 +63,8 @@ fn initialization(target: &WebviewUrl, project: &Project) -> Result<Vec<String>,
         }
         _ => return Err("Unexpected webview origin".into()),
     };
+    #[cfg(target_os = "macos")]
+    let scope = format!("!window.opener && ({scope})");
     let scoped =
         |body: &str| format!("(() => {{ if (window !== top || !({scope})) return;\n{body}\n}})();");
     for script in &project.scripts {
@@ -80,16 +84,40 @@ fn initialization(target: &WebviewUrl, project: &Project) -> Result<Vec<String>,
         scripts.push(scoped(&format!(r#"
 window.addEventListener('load', () => {{
   const delay = {seconds} * 1000;
-  const end = Date.now() + delay;
-  setTimeout(() => location.reload(), delay);
-  if (!{countdown}) return;
-  const badge = document.createElement('span');
-  badge.setAttribute('aria-hidden', 'true');
-  badge.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;pointer-events:none;background:rgba(0,0,0,.7);color:white;border-radius:14px;font:13px/24px system-ui;padding:0 10px';
-  const tick = () => {{ badge.textContent = '↻ ' + Math.max(0,Math.ceil((end-Date.now())/1000)) + 's'; }};
-  tick();
+  if (!{countdown}) {{
+    setTimeout(() => location.reload(), delay);
+    return;
+  }}
+  const badge = document.createElement('button');
+  badge.type = 'button';
+  badge.style.cssText = 'all:initial;position:fixed;top:16px;right:16px;z-index:2147483647;cursor:pointer;background:rgba(0,0,0,.78);color:white;border-radius:18px;font:14px/36px system-ui;text-align:center;min-width:76px;padding:0 10px;box-shadow:0 1px 4px #0003';
+  let remaining = delay;
+  let deadline = performance.now() + remaining;
+  let paused = false;
+  let timer;
+  const tick = () => {{
+    clearTimeout(timer);
+    if (!paused) remaining = Math.max(0, deadline - performance.now());
+    if (!remaining) {{
+      location.reload();
+      return;
+    }}
+    const seconds = Math.ceil(remaining / 1000);
+    badge.textContent = (paused ? '▶ ' : 'Ⅱ ') + seconds + 's';
+    badge.setAttribute('aria-pressed', String(paused));
+    if (!paused) timer = setTimeout(tick, remaining - (seconds - 1) * 1000);
+  }};
+  badge.addEventListener('click', event => {{
+    event.stopPropagation();
+    if (paused) deadline = performance.now() + remaining;
+    else remaining = Math.max(0, deadline - performance.now());
+    paused = !paused;
+    tick();
+  }});
+  badge.addEventListener('focus', () => badge.style.outline = '2px solid Highlight');
+  badge.addEventListener('blur', () => badge.style.outline = 'none');
   document.documentElement.append(badge);
-  setInterval(tick, 1000);
+  tick();
 }}, {{once:true}});"#)));
     }
     Ok(scripts)
@@ -125,6 +153,94 @@ impl<R: Runtime> Assets<R> for Site {
     }
 }
 
+fn save_target(destination: &mut PathBuf, directory: &Path) -> bool {
+    let Some(name) = destination.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    if name.starts_with('.')
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if !directory.is_absolute() || fs::create_dir_all(directory).is_err() {
+        return false;
+    }
+    let (stem, extension) = name
+        .rfind('.')
+        .map_or((name.as_ref(), ""), |i| name.split_at(i));
+    for n in 0..1000 {
+        let path = if n == 0 {
+            directory.join(name.as_ref())
+        } else {
+            directory.join(format!("{stem} ({n}){extension}"))
+        };
+        match path.symlink_metadata() {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                *destination = path;
+                return true;
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn configure_window<'a, M: Manager<tauri::Wry>>(
+    builder: WebviewWindowBuilder<'a, tauri::Wry, M>,
+    app: tauri::AppHandle,
+    project: std::sync::Arc<Project>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, M> {
+    let mut builder = builder.incognito(project.fresh_session);
+    if let Some(ua) = &project.user_agent {
+        builder = builder.user_agent(ua);
+    }
+    if !project.java_script {
+        builder = builder.disable_javascript();
+    }
+    if let Some([r, g, b]) = project.background {
+        builder = builder.background_color(tauri::webview::Color(r, g, b, 255));
+    }
+    let downloads = project.downloads;
+    builder
+        .on_download(move |view, event| match event {
+            DownloadEvent::Requested { destination, .. } => {
+                downloads
+                    && view
+                        .path()
+                        .download_dir()
+                        .or_else(|_| view.path().home_dir().map(|home| home.join("Downloads")))
+                        .is_ok_and(|dir| save_target(destination, &dir))
+            }
+            _ => true,
+        })
+        .on_new_window(move |url, features| {
+            if project.block_popups
+                || !matches!(url.scheme(), "https" | "http" | "about" | "tauri" | "blob")
+            {
+                return NewWindowResponse::Deny;
+            }
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let child = WebviewWindowBuilder::new(
+                &app,
+                format!("popup-{number}"),
+                WebviewUrl::External("about:blank".parse().unwrap()),
+            )
+            .title(&project.name)
+            .window_features(features);
+            match configure_window(child, app.clone(), project.clone()).build() {
+                Ok(window) => NewWindowResponse::Create { window },
+                Err(error) => {
+                    eprintln!("Cannot open window: {error}");
+                    NewWindowResponse::Deny
+                }
+            }
+        })
+}
+
 fn runtime_path() -> Result<PathBuf, Box<dyn Error>> {
     let exe = std::env::current_exe()?;
     let folder = exe.parent().ok_or("Missing executable directory")?;
@@ -136,7 +252,7 @@ fn runtime_path() -> Result<PathBuf, Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
     let project: Project = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    if project.schema != 3
+    if project.schema != 4
         || !(2500..=50000).contains(&project.zoom)
         || project.name.trim().is_empty()
         || project.identifier.split('.').count() < 2
@@ -172,26 +288,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let icon = tauri::image::Image::from_path(root.join("icon.png"))?;
     tauri::Builder::default()
         .setup(move |app| {
-            let name = project.name;
-            let mut builder = WebviewWindowBuilder::new(app, "main", target);
-            if let Some(ua) = project.user_agent {
-                if ua.chars().any(char::is_control) {
-                    return Err("Invalid user agent".into());
-                }
-                builder = builder.user_agent(&ua);
+            let name = project.name.clone();
+            if project
+                .user_agent
+                .as_ref()
+                .is_some_and(|ua| ua.chars().any(char::is_control))
+            {
+                return Err("Invalid user agent".into());
             }
-            if !project.java_script {
-                builder = builder.disable_javascript();
-            }
-            if let Some([r, g, b]) = project.background {
-                builder = builder.background_color(tauri::webview::Color(r, g, b, 255));
-            }
-            if !project.downloads {
-                builder = builder.on_download(|_, _| false);
-            }
-            if project.block_popups {
-                builder = builder.on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-            }
+            let project = std::sync::Arc::new(project);
+            let mut builder = configure_window(
+                WebviewWindowBuilder::new(app, "main", target),
+                app.handle().clone(),
+                project.clone(),
+            );
             for script in scripts {
                 builder = builder.initialization_script(script);
             }
@@ -207,6 +317,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 })
                 .build()?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                let allowed = !project.block_popups && project.java_script;
+                window.with_webview(move |platform| {
+                    #[cfg(target_os = "macos")]
+                    unsafe {
+                        let view = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
+                        view.configuration()
+                            .preferences()
+                            .setJavaScriptCanOpenWindowsAutomatically(allowed);
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        use webkit2gtk::{SettingsExt, WebViewExt};
+                        if let Some(settings) = platform.inner().settings() {
+                            settings.set_javascript_can_open_windows_automatically(allowed);
+                        }
+                    }
+                })?;
+            }
             if project.zoom != 10000 {
                 window.set_zoom(f64::from(project.zoom) / 10000.0)?;
             }

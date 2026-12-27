@@ -15,3 +15,9 @@ tauri = { version = "2", features = ["custom-protocol", "image-png"] }
 [profile.release]
 opt-level = "s"
 strip = "symbols"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebView", "WKPreferences", "WKWebViewConfiguration"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3"
