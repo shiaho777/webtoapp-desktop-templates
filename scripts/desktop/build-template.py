@@ -25,6 +25,10 @@ if flags is None:
 remap = f"--remap-path-prefix={Path.home()}=/build"
 environment = {**os.environ, "CARGO_TARGET_DIR": str(target),
                "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(filter(None, (flags, remap)))}
+if system != "Windows":
+    environment["CFLAGS"] = " ".join(filter(None, (
+        environment.get("CFLAGS"), f"-ffile-prefix-map={Path.home()}=/build"
+    )))
 subprocess.run(
     ["cargo", "build", "--manifest-path", "desktop-shell/Cargo.toml", "--locked", "--release"],
     cwd=root,

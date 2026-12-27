@@ -29,6 +29,7 @@ struct Envelope {
     password: bool,
     activation: bool,
     remember: bool,
+    remote: bool,
     salt: String,
     slots: Vec<String>,
     labels: Vec<String>,
@@ -41,6 +42,7 @@ struct Grant {
     expires: Option<u64>,
     duration: Option<u64>,
     limit: Option<u64>,
+    remote: Option<super::remote::Remote>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,8 +84,8 @@ fn store(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
 impl Envelope {
     fn identity(&self) -> String {
         format!(
-            "WTA8|{}|{}|{}|{}|{}",
-            self.id, self.salt, self.password, self.activation, self.remember
+            "WTA9|{}|{}|{}|{}|{}|{}",
+            self.id, self.salt, self.password, self.activation, self.remember, self.remote
         )
     }
 
@@ -91,7 +93,7 @@ impl Envelope {
         Some(dirs::data_local_dir()?.join(&self.id).join("licenses"))
     }
 
-    fn grant(&self, pass: &Key, save: bool) -> Option<Key> {
+    fn grant(&self, pass: &Key, save: bool, code: &str) -> Option<(Key, Option<String>)> {
         let name = self.identity();
         let grant: Grant = self.slots.iter().find_map(|slot| {
             let decoded = hex::decode(slot).ok()?;
@@ -99,8 +101,18 @@ impl Envelope {
             serde_json::from_slice(&data).ok()
         })?;
         let content = key(&grant.key)?;
+        if self.remote {
+            if !self.activation || self.remember || code.is_empty() {
+                return None;
+            }
+            let delivered = grant.remote?.verify(&self.folder()?, code)?;
+            return Some((content, delivered));
+        }
+        if grant.remote.is_some() {
+            return None;
+        }
         if !self.activation {
-            return Some(content);
+            return Some((content, None));
         }
         let dir = self.folder()?;
         fs::create_dir_all(&dir).ok()?;
@@ -138,7 +150,7 @@ impl Envelope {
         if save && self.remember && !self.password {
             store(&dir, &self.salt, &pass[..]).ok()?;
         }
-        Some(content)
+        Some((content, None))
     }
 }
 
@@ -158,6 +170,12 @@ impl<R: Runtime> Assets<R> for Page {
 
 #[tauri::command]
 async fn unlock(app: tauri::AppHandle, password: String, code: String) -> Result<(), ()> {
+    tauri::async_runtime::spawn_blocking(move || unlock_sync(app, password, code))
+        .await
+        .map_err(|_| ())?
+}
+
+fn unlock_sync(app: tauri::AppHandle, password: String, code: String) -> Result<(), ()> {
     let lock = app.state::<Envelope>();
     if password.len() > 2048
         || code.len() > 1024
@@ -166,7 +184,11 @@ async fn unlock(app: tauri::AppHandle, password: String, code: String) -> Result
     {
         return Err(());
     }
-    let secret = Zeroizing::new(format!("{}\0{}", password, code.trim()));
+    let secret = Zeroizing::new(format!(
+        "{}\0{}",
+        password,
+        if lock.remote { "" } else { code.trim() }
+    ));
     let mut pass = Key::default();
     pbkdf2::pbkdf2_hmac::<Sha256>(
         secret.as_bytes(),
@@ -174,9 +196,12 @@ async fn unlock(app: tauri::AppHandle, password: String, code: String) -> Result
         600000,
         &mut pass[..],
     );
-    let content = lock.grant(&pass, true).ok_or(())?;
+    let (content, delivered) = lock.grant(&pass, true, code.trim()).ok_or(())?;
     let mut out = std::io::stdout().lock();
     out.write_all(&content[..]).map_err(|_| ())?;
+    if let Some(url) = delivered {
+        out.write_all(url.as_bytes()).map_err(|_| ())?;
+    }
     out.flush().map_err(|_| ())?;
     app.exit(0);
     Ok(())
@@ -239,11 +264,11 @@ pub fn read(root: &Path) -> Result<Option<(Vec<u8>, Option<Key>)>, Box<dyn Error
         lock.folder()
             .and_then(|dir| fs::read(dir.join(&lock.salt)).ok())
             .and_then(|v| v.try_into().ok())
-            .and_then(|v| lock.grant(&Zeroizing::new(v), false))
+            .and_then(|v| lock.grant(&Zeroizing::new(v), false, ""))
     } else {
         None
     };
-    let secret = if let Some(v) = saved {
+    let (secret, delivered) = if let Some(v) = saved {
         v
     } else {
         let result = Command::new(std::env::current_exe()?)
@@ -257,14 +282,24 @@ pub fn read(root: &Path) -> Result<Option<(Vec<u8>, Option<Key>)>, Box<dyn Error
         if result.stdout.is_empty() {
             return Ok(None);
         }
-        Key::new(
-            result
-                .stdout
-                .try_into()
-                .map_err(|_| "Invalid unlock response")?,
-        )
+        let buf = Zeroizing::new(result.stdout);
+        if buf.len() < 32 || (buf.len() > 32 && !lock.remote) {
+            return Err("Invalid unlock response".into());
+        }
+        let key = Key::new(buf[..32].try_into()?);
+        let delivered = if buf.len() == 32 {
+            None
+        } else {
+            Some(std::str::from_utf8(&buf[32..])?.to_owned())
+        };
+        (key, delivered)
     };
     let config = open(&secret, "config.json", &fs::read(root.join("project.wta"))?)
         .ok_or("Protected configuration is damaged")?;
+    if let Some(url) = delivered {
+        let mut value: serde_json::Value = serde_json::from_slice(&config)?;
+        value["url"] = serde_json::Value::String(url);
+        return Ok(Some((serde_json::to_vec(&value)?, Some(secret))));
+    }
     Ok(Some((config, Some(secret))))
 }

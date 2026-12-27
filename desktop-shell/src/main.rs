@@ -2,6 +2,10 @@
 
 mod access;
 mod gecko;
+#[cfg(target_os = "linux")]
+mod privacy;
+mod remote;
+mod route;
 
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -26,6 +30,7 @@ struct Project {
     autoplay: bool,
     third_party_cookies: bool,
     proxy: Option<tauri::Url>,
+    routing: Option<route::Settings>,
     cleartext_hosts: Option<Vec<String>>,
     bootstrap: Option<String>,
     page: serde_json::Value,
@@ -424,7 +429,14 @@ fn configure_window<'a, M: Manager<tauri::Wry>>(
             .title(&project.name)
             .window_features(features);
             match configure_window(child, app.clone(), project.clone()).build() {
-                Ok(window) => NewWindowResponse::Create { window },
+                Ok(window) => {
+                    #[cfg(target_os = "linux")]
+                    if project.anti_capture && privacy::protect(&window).is_err() {
+                        let _ = window.close();
+                        return NewWindowResponse::Deny;
+                    }
+                    NewWindowResponse::Create { window }
+                }
                 Err(error) => {
                     eprintln!("Cannot open window: {error}");
                     NewWindowResponse::Deny
@@ -513,9 +525,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let Some((config, key)) = access::read(&root)? else {
         return Ok(());
     };
-    let project: Project = serde_json::from_slice(&config)?;
+    let mut project: Project = serde_json::from_slice(&config)?;
     drop(config);
-    if project.schema != 8
+    if project.schema != 9
         || project.proxy.as_ref().is_some_and(|url| {
             !matches!(url.scheme(), "http" | "socks5")
                 || url.host().is_none()
@@ -536,6 +548,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
     {
         return Err("Invalid desktop project identity or schema".into());
+    }
+    route::start(&mut project)?;
+    #[cfg(target_os = "linux")]
+    if project.anti_capture {
+        gtk::glib::set_prgname(Some("io.webtoapp.protected"));
     }
     let mut context = tauri::generate_context!();
     context.package_info_mut().name = project.name.clone();
@@ -617,6 +634,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .build()?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            #[cfg(target_os = "linux")]
+            if project.anti_capture {
+                privacy::protect(&window)?;
+            }
             #[cfg(target_os = "linux")]
             let autoplay = project.autoplay;
             #[cfg(target_os = "linux")]
