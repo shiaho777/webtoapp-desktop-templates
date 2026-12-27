@@ -10,15 +10,17 @@ Generic Tauri runtimes for WebToApp. The release contains three gzip-compressed 
 
 The Android builder supplies a project-specific icon, metadata and the website or local assets. These blank executables require a matching runtime directory and cannot run standalone. The macOS executable is unsigned so the builder can sign the completed application bundle.
 
-Schema 6 supports explicit popup and download policies, private sessions, and click-to-pause refresh countdowns. Downloads are saved under the system Downloads folder. Click the timer a second time to resume with the remaining time.
+Schema 7 adds Gecko via a dedicated desktop Firefox application window and profile. The Android builder provides the matching chrome resources. Set WTA_FIREFOX_BIN to an absolute path for nonstandard Firefox installations. The default engine on each platform is listed above.
+
+The runtime supports explicit popup and download policies, private sessions, and click-to-pause refresh countdowns. Downloads are saved under the system Downloads folder or the app data directory for private downloads. Click the timer a second time to resume with the remaining time.
 
 ## Building
 
-With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v6.0.1` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
+With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v7.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
 
 ## Runtime schema 5
 
-The runtime reads UTF-8 JSON from `runtime/config.json` next to the executable on Windows and Linux, or under `Contents/Resources` on macOS. It expects `schema`, `identifier`, `name`, `version`, `javaScript`, `zoom` in basis points, optional `userAgent`, and one of `url` or `entry`. Local entry paths are relative to `runtime/www`. The icon is `runtime/icon.png`. Schema 6 also requires `floatingBack`, `overscroll`, `persistCookies`, `freshSession`, `resumeLastPage`, `downloads`, `blockPopups`, `showCountdown` and `scripts` (a list of `code` and `runAt` objects). Optional `background` is an RGB byte array. Optional `refreshSeconds` accepts integers from 5 through 600.
+The runtime reads UTF-8 JSON from `runtime/config.json` next to the executable on Windows and Linux, or under `Contents/Resources` on macOS. It expects `schema`, `identifier`, `name`, `version`, `javaScript`, `zoom` in basis points, optional `userAgent`, and one of `url` or `entry`. Local entry paths are relative to `runtime/www`. The icon is `runtime/icon.png`. Schema 7 also requires `floatingBack`, `overscroll`, `persistCookies`, `freshSession`, `resumeLastPage`, `downloads`, `blockPopups`, `showCountdown` and `scripts` (a list of `code` and `runAt` objects). Optional `background` is an RGB byte array. Optional `refreshSeconds` accepts integers from 5 through 600.
 
 A floating back button appears when page navigation can go back. Setting overscroll to false disables the root overscroll effect using CSS. These controls require JavaScript and apply to the main frame on the entry origin.
 

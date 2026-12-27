@@ -8,9 +8,14 @@ publish = false
 tauri-build = "2"
 
 [dependencies]
+dirs = "7"
+tempfile = "3"
+tiny_http = "0.12"
+mime_guess = "2"
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["custom-protocol", "image-png"] }
+tauri = { version = "2", features = ["custom-protocol", "image-png", "macos-proxy"] }
 
 [profile.release]
 opt-level = "s"

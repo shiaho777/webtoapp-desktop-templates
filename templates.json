@@ -1,24 +1,24 @@
 {
-  "release": "v6.0.1",
-  "schema": 6,
+  "release": "v7.0.0",
+  "schema": 7,
   "templates": {
     "MACOS_ARM64": {
-      "bytes": 6800648,
-      "compressed": 2173909,
-      "compressedSha256": "46e6ca567e6a5342a62bfb36893494eaad86aaac92d5a8d424283fc8b6f45b6b",
-      "sha256": "3ed358885efa1429052082dd46b95c892fc47811d5116b9053298e3e32d585e0"
+      "bytes": 7276952,
+      "compressed": 2352943,
+      "compressedSha256": "0757aab8b808d561f32a305a9c4cd7ce1cd446dd5fb2074564678ad322258e47",
+      "sha256": "95ab638d2cee7aff6d17a61a3bc71c0d9d196834a0d72a2b893f8e993cc6a17d"
     },
     "WINDOWS_X64": {
-      "bytes": 7732224,
-      "compressed": 2271000,
-      "compressedSha256": "60d8c234c1036f2e0e4908ecaa97815f76ff62c7f71e20b8a99bb547f7158468",
-      "sha256": "d33a28a3ad4520264873a84f7c32c71d8263a6edfece3d105f75501f0a286dc6"
+      "bytes": 8244224,
+      "compressed": 2460326,
+      "compressedSha256": "acddd4771ba56b233209613d5dac26691e5c43acf6887e2053720eaa8835dc58",
+      "sha256": "d8b0289d3f3cda622344237bd9768e45f1bac888cb2f8688105630762f0a021a"
     },
     "LINUX_X64": {
-      "bytes": 6951544,
-      "compressed": 2301824,
-      "compressedSha256": "52bfc453aecf4c60d3bca3ca520b3b0e8045231a4e3f49c9247c8041b76503d4",
-      "sha256": "b138c3c1b8b2fcec2619918b5a00d13a56ddf5e59caeabe5b466a4fa1c973a41"
+      "bytes": 7525552,
+      "compressed": 2496653,
+      "compressedSha256": "8c369e9b3a65d503903ce41966e28ec220bb026aa68170a124ec7e7f9979fdcf",
+      "sha256": "1d960cc0a0c2e943cb5ee9b6bd7829a4cac56b5829d484c0c610d411840a8dd3"
     }
   }
 }

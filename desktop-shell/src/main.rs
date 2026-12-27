@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod gecko;
+
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::error::Error;
@@ -13,6 +15,19 @@ use tauri::{Assets, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Project {
     schema: u32,
+    gecko: bool,
+    fullscreen: bool,
+    zoom_enabled: bool,
+    private_downloads: bool,
+    anti_capture: bool,
+    cache_enabled: bool,
+    dom_storage: bool,
+    autoplay: bool,
+    third_party_cookies: bool,
+    proxy: Option<tauri::Url>,
+    cleartext_hosts: Option<Vec<String>>,
+    bootstrap: Option<String>,
+    page: serde_json::Value,
     identifier: String,
     name: String,
     version: String,
@@ -71,6 +86,9 @@ fn initialization(target: &WebviewUrl, project: &Project) -> Result<Vec<String>,
     let scope = format!("!window.opener && ({scope})");
     let scoped =
         |body: &str| format!("(() => {{ if (window !== top || !({scope})) return;\n{body}\n}})();");
+    if let Some(source) = &project.bootstrap {
+        scripts.push(scoped(&format!("({source})({});", project.page)));
+    }
     if project.resume_last_page {
         let WebviewUrl::External(entry) = target else {
             return Err("Reading history requires a website".into());
@@ -318,12 +336,39 @@ fn save_target(destination: &mut PathBuf, directory: &Path) -> bool {
     false
 }
 
+fn permits(project: &Project, url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "http" => {
+            let Some(host) = url.host_str() else {
+                return false;
+            };
+            (cfg!(windows) && project.entry.is_some() && host == "tauri.localhost")
+                || project.cleartext_hosts.as_ref().is_none_or(|hosts| {
+                    hosts
+                        .iter()
+                        .any(|h| h == host.trim_matches(['[', ']']).trim_end_matches('.'))
+                })
+        }
+        "https" | "blob" | "about" => true,
+        "tauri" => project.entry.is_some() && url.host_str() == Some("localhost"),
+        _ => false,
+    }
+}
+
 fn configure_window<'a, M: Manager<tauri::Wry>>(
     builder: WebviewWindowBuilder<'a, tauri::Wry, M>,
     app: tauri::AppHandle,
     project: std::sync::Arc<Project>,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, M> {
     let mut builder = builder.incognito(project.fresh_session || !project.persist_cookies);
+    let nav = project.clone();
+    builder = builder
+        .zoom_hotkeys_enabled(project.zoom_enabled)
+        .content_protected(project.anti_capture)
+        .on_navigation(move |url| permits(&nav, url));
+    if let Some(proxy) = &project.proxy {
+        builder = builder.proxy_url(proxy.clone());
+    }
     if let Some(ua) = &project.user_agent {
         builder = builder.user_agent(ua);
     }
@@ -334,22 +379,31 @@ fn configure_window<'a, M: Manager<tauri::Wry>>(
         builder = builder.background_color(tauri::webview::Color(r, g, b, 255));
     }
     let downloads = project.downloads;
+    let private = project.private_downloads;
+    let policy = project.clone();
     builder
         .on_download(move |view, event| match event {
-            DownloadEvent::Requested { destination, .. } => {
-                downloads
-                    && view
-                        .path()
+            DownloadEvent::Requested {
+                url, destination, ..
+            } => {
+                if !downloads || (!permits(&policy, &url) && url.scheme() != "data") {
+                    return false;
+                }
+                let directory = if private {
+                    view.path()
+                        .app_local_data_dir()
+                        .map(|p| p.join("Downloads"))
+                } else {
+                    view.path()
                         .download_dir()
                         .or_else(|_| view.path().home_dir().map(|home| home.join("Downloads")))
-                        .is_ok_and(|dir| save_target(destination, &dir))
+                };
+                directory.is_ok_and(|dir| save_target(destination, &dir))
             }
             _ => true,
         })
         .on_new_window(move |url, features| {
-            if project.block_popups
-                || !matches!(url.scheme(), "https" | "http" | "about" | "tauri" | "blob")
-            {
+            if project.block_popups || !permits(&project, &url) {
                 return NewWindowResponse::Deny;
             }
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -449,7 +503,16 @@ mod network_cache {
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
     let project: Project = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    if project.schema != 6
+    if project.schema != 7
+        || project.proxy.as_ref().is_some_and(|url| {
+            !matches!(url.scheme(), "http" | "socks5")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.port_or_known_default().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+        })
         || (!project.java_script && (project.floating_back || !project.overscroll))
         || (project.resume_last_page
             && (!project.java_script || !project.persist_cookies || project.fresh_session))
@@ -477,13 +540,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         (None, Some(address)) => {
             let url = tauri::Url::parse(&address)?;
-            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !permits(&project, &url)
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
                 return Err("Unsupported website URL".into());
             }
             WebviewUrl::External(url)
         }
         _ => return Err("Expected a single website source".into()),
     };
+    if project.gecko {
+        if let Some(exe) = gecko::executable() {
+            return gecko::launch(&exe, &root, &project);
+        }
+        let name = project.name;
+        tauri::Builder::default().setup(move |app| {
+            WebviewWindowBuilder::new(app, "missing", WebviewUrl::External("about:blank".parse()?))
+                .title(name).inner_size(520., 200.)
+                .initialization_script(r#"document.addEventListener('DOMContentLoaded', () => {
+                  document.body.style.cssText = 'font:17px/1.6 system-ui;padding:26px;color-scheme:light dark';
+                  document.body.textContent = (navigator.language.startsWith('zh') ?
+                    '此应用使用 Gecko。请安装桌面版 Firefox 后重新启动应用。' :
+                    'This app uses Gecko. Install Firefox for desktop and reopen the app.') + '  https://www.mozilla.org/firefox/';
+                });"#).build()?;
+            Ok(())
+        }).run(context)?;
+        return Ok(());
+    }
     let scripts = initialization(&target, &project)?;
     let icon = tauri::image::Image::from_path(root.join("icon.png"))?;
     let builder = tauri::Builder::default().setup(move |app| {
@@ -507,6 +593,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let window = builder
             .title(name.clone())
             .inner_size(1060.0, 720.0)
+            .fullscreen(project.fullscreen)
             .icon(icon)?
             .on_document_title_changed(move |window, title| {
                 if !title.is_empty() {
@@ -518,6 +605,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .build()?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            #[cfg(target_os = "linux")]
+            let autoplay = project.autoplay;
+            #[cfg(target_os = "linux")]
+            let storage = project.dom_storage;
             let allowed = !project.block_popups && project.java_script;
             #[cfg(target_os = "linux")]
             let persistent =
@@ -538,6 +629,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     if let Some(settings) = platform.inner().settings() {
                         settings.set_javascript_can_open_windows_automatically(allowed);
+                        settings.set_media_playback_requires_user_gesture(!autoplay);
+                        settings.set_enable_html5_local_storage(storage);
                     }
                 }
             })?;
