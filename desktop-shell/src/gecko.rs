@@ -37,8 +37,12 @@ pub fn executable() -> Option<PathBuf> {
     paths.into_iter().find(|p| p.is_absolute() && p.is_file())
 }
 
-fn local_site(root: &Path, entry: &str) -> Result<Url, Box<dyn Error>> {
-    let site = Site(root.join("www").canonicalize()?);
+fn local_site(
+    root: &Path,
+    entry: &str,
+    key: Option<super::access::Key>,
+) -> Result<Url, Box<dyn Error>> {
+    let site = Site(root.join("www").canonicalize()?, key);
     site.file(entry).ok_or("Missing web entry")?;
     let server = Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
     let host = server.server_addr().to_string();
@@ -58,20 +62,18 @@ fn local_site(root: &Path, entry: &str) -> Result<Url, Box<dyn Error>> {
                             || matches!(h.value.as_str(), "same-origin" | "none"))
                 });
             let path = request.url().split('?').next().unwrap_or_default();
-            let file = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
+            let name = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
                 .decode_utf8()
-                .ok()
-                .and_then(|key| site.file(&key));
-            let Some(path) = file.filter(|_| allowed) else {
+                .ok();
+            let Some((name, bytes)) = name
+                .filter(|_| allowed)
+                .and_then(|n| site.read(&n).map(|bytes| (n, bytes)))
+            else {
                 let _ = request.respond(Response::empty(404));
                 continue;
             };
-            let Ok(open) = fs::File::open(&path) else {
-                let _ = request.respond(Response::empty(404));
-                continue;
-            };
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
-            let response = Response::from_file(open)
+            let mime = mime_guess::from_path(name.as_ref()).first_or_octet_stream();
+            let response = Response::from_data(bytes)
                 .with_header(Header::from_bytes("Content-Type", mime.as_ref()).unwrap())
                 .with_header(
                     Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
@@ -83,7 +85,12 @@ fn local_site(root: &Path, entry: &str) -> Result<Url, Box<dyn Error>> {
     Ok(url)
 }
 
-pub fn launch(exe: &Path, root: &Path, project: &Project) -> Result<(), Box<dyn Error>> {
+pub fn launch(
+    exe: &Path,
+    root: &Path,
+    project: &Project,
+    key: Option<super::access::Key>,
+) -> Result<(), Box<dyn Error>> {
     let data = dirs::data_local_dir()
         .ok_or("Missing data folder")?
         .join(&project.identifier);
@@ -97,7 +104,7 @@ pub fn launch(exe: &Path, root: &Path, project: &Project) -> Result<(), Box<dyn 
         .unwrap_or_else(|| data.join("gecko"));
     fs::create_dir_all(&profile)?;
     let target = match (&project.entry, &project.url) {
-        (Some(entry), None) => local_site(root, entry)?,
+        (Some(entry), None) => local_site(root, entry, key)?,
         (None, Some(address)) => Url::parse(address)?,
         _ => return Err("Invalid Gecko entry".into()),
     };

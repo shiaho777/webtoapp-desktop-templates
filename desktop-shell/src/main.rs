@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod access;
 mod gecko;
 
 use serde::Deserialize;
@@ -271,9 +272,16 @@ window.addEventListener('load', () => {{
     Ok(scripts)
 }
 
-struct Site(PathBuf);
+struct Site(PathBuf, Option<access::Key>);
 
 impl Site {
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let bytes = fs::read(self.file(name)?).ok()?;
+        match &self.1 {
+            Some(key) => access::open(key, &format!("www/{name}"), &bytes),
+            None => Some(bytes),
+        }
+    }
     fn file(&self, key: &str) -> Option<PathBuf> {
         let path = Path::new(key);
         if key.contains([':', '\\'])
@@ -288,8 +296,8 @@ impl Site {
 
 impl<R: Runtime> Assets<R> for Site {
     fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
-        let path = self.file(key.as_ref().trim_start_matches('/'))?;
-        Some(Cow::Owned(fs::read(path).ok()?))
+        self.read(key.as_ref().trim_start_matches('/'))
+            .map(Cow::Owned)
     }
 
     fn iter(&self) -> Box<AssetsIter<'_>> {
@@ -502,8 +510,12 @@ mod network_cache {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
-    let project: Project = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    if project.schema != 7
+    let Some((config, key)) = access::read(&root)? else {
+        return Ok(());
+    };
+    let project: Project = serde_json::from_slice(&config)?;
+    drop(config);
+    if project.schema != 8
         || project.proxy.as_ref().is_some_and(|url| {
             !matches!(url.scheme(), "http" | "socks5")
                 || url.host().is_none()
@@ -533,7 +545,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     context.config_mut().product_name = Some(project.name.clone());
     let target = match (project.entry.clone(), project.url.clone()) {
         (Some(entry), None) => {
-            let site = Site(root.join("www").canonicalize()?);
+            let site = Site(root.join("www").canonicalize()?, key.clone());
             site.file(&entry).ok_or("Invalid website entry")?;
             context.set_assets(Box::new(site));
             WebviewUrl::App(entry.into())
@@ -554,7 +566,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     if project.gecko {
         if let Some(exe) = gecko::executable() {
-            return gecko::launch(&exe, &root, &project);
+            return gecko::launch(&exe, &root, &project, key);
         }
         let name = project.name;
         tauri::Builder::default().setup(move |app| {
