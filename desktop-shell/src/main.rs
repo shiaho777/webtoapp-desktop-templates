@@ -24,6 +24,8 @@ struct Project {
     block_popups: bool,
     downloads: bool,
     fresh_session: bool,
+    persist_cookies: bool,
+    resume_last_page: bool,
     background: Option<[u8; 3]>,
     refresh_seconds: Option<u32>,
     show_countdown: bool,
@@ -67,6 +69,48 @@ fn initialization(target: &WebviewUrl, project: &Project) -> Result<Vec<String>,
     let scope = format!("!window.opener && ({scope})");
     let scoped =
         |body: &str| format!("(() => {{ if (window !== top || !({scope})) return;\n{body}\n}})();");
+    if project.resume_last_page {
+        let WebviewUrl::External(entry) = target else {
+            return Err("Reading history requires a website".into());
+        };
+        let entry = serde_json::to_string(entry.as_str())?;
+        scripts.push(scoped(&format!(r#"
+const entry = {entry};
+const key = 'webtoapp:reading:' + new URL(entry).pathname;
+const eligible = url => url.origin === location.origin && !url.username && !url.password &&
+  !url.search && !url.hash && !url.pathname.startsWith('//');
+const first = !sessionStorage.getItem(key);
+sessionStorage.setItem(key, 'active');
+let previous;
+try {{
+  previous = JSON.parse(localStorage.getItem(key));
+}} catch (error) {{
+  if (!(error instanceof SyntaxError)) throw error;
+  localStorage.removeItem(key);
+}}
+if (previous && typeof previous.path === 'string' && previous.path.startsWith('/')) {{
+  const saved = new URL(previous.path, location.origin);
+  if (eligible(saved)) {{
+    if (first && location.href === entry && saved.href !== entry) {{
+      location.replace(saved.href);
+      return;
+    }}
+    if (location.href === saved.href && Number.isFinite(previous.y) && previous.y > 0) {{
+      window.addEventListener('load', () => window.scrollTo(0, previous.y), {{once:true}});
+    }}
+  }}
+}}
+const save = () => {{
+  if (eligible(new URL(location.href))) localStorage.setItem(key, JSON.stringify({{path:location.pathname,y:window.scrollY}}));
+}};
+let pending;
+window.addEventListener('scroll', () => {{
+  clearTimeout(pending);
+  pending = setTimeout(save, 150);
+}}, {{passive:true}});
+window.addEventListener('load', save, {{once:true}});
+window.addEventListener('pagehide', save);"#)));
+    }
     for script in &project.scripts {
         let function = format!("function() {{\n{}\n}}", script.code);
         let body = match script.run_at {
@@ -193,7 +237,7 @@ fn configure_window<'a, M: Manager<tauri::Wry>>(
     app: tauri::AppHandle,
     project: std::sync::Arc<Project>,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, M> {
-    let mut builder = builder.incognito(project.fresh_session);
+    let mut builder = builder.incognito(project.fresh_session || !project.persist_cookies);
     if let Some(ua) = &project.user_agent {
         builder = builder.user_agent(ua);
     }
@@ -252,7 +296,9 @@ fn runtime_path() -> Result<PathBuf, Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
     let project: Project = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    if project.schema != 4
+    if project.schema != 5
+        || (project.resume_last_page
+            && (!project.java_script || !project.persist_cookies || project.fresh_session))
         || !(2500..=50000).contains(&project.zoom)
         || project.name.trim().is_empty()
         || project.identifier.split('.').count() < 2
