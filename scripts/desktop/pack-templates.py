@@ -17,7 +17,8 @@ for target in ["MACOS_ARM64", "WINDOWS_X64", "LINUX_X64"]:
         raise ValueError(f"Unmapped build path in {target}")
     blob = gzip.compress(data, mtime=0)
     (dest / (target + ".gz")).write_bytes(blob)
-    templates[target] = {"bytes": len(data), "compressed": len(blob), "sha256": hashlib.sha256(data).hexdigest()}
+    templates[target] = {"bytes": len(data), "compressed": len(blob),
+                         "compressedSha256": hashlib.sha256(blob).hexdigest(), "sha256": hashlib.sha256(data).hexdigest()}
 manifest = json.dumps({"release": version, "templates": templates}, indent=2) + "\n"
 (assets / "templates.json").write_text(manifest)
 (dest / "templates.json").write_text(manifest)

@@ -1,6 +1,6 @@
 # WebToApp desktop templates
 
-Generic Tauri runtimes for WebToApp. The release contains three gzip-compressed executable templates and a manifest. The pinned SHA-256 and byte count in `templates.json` apply to the decompressed executable.
+Generic Tauri runtimes for WebToApp. The release contains three gzip-compressed executable templates and a manifest. In `templates.json`, `compressedSha256` and `compressed` identify the downloaded gzip file. `sha256` and `bytes` identify the uncompressed executable. The tagged `dist/` directory mirrors the same three archives for CDN access. Always check both hashes and sizes against a trusted manifest.
 
 | Template | Runtime |
 | --- | --- |
@@ -12,10 +12,12 @@ The Android builder supplies a project-specific icon, metadata and the website o
 
 ## Building
 
-With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v2.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
+With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v3.0.0` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
 
-## Runtime schema 2
+## Runtime schema 3
 
-The runtime reads UTF-8 JSON from `runtime/config.json` next to the executable on Windows and Linux, or under `Contents/Resources` on macOS. It expects `schema`, `identifier`, `name`, `version`, `javaScript`, `zoom` in basis points, optional `userAgent`, and one of `url` or `entry`. Local entry paths are relative to `runtime/www`. The icon is `runtime/icon.png`.
+The runtime reads UTF-8 JSON from `runtime/config.json` next to the executable on Windows and Linux, or under `Contents/Resources` on macOS. It expects `schema`, `identifier`, `name`, `version`, `javaScript`, `zoom` in basis points, optional `userAgent`, and one of `url` or `entry`. Local entry paths are relative to `runtime/www`. The icon is `runtime/icon.png`. Schema 3 also requires `downloads`, `blockPopups`, `showCountdown` and `scripts` (a list of `code` and `runAt` objects). Optional `background` is an RGB byte array. Optional `refreshSeconds` accepts integers from 5 through 600.
+
+Scripts and timed reloads require JavaScript. They run in the main frame on the configured origin. Enabled user scripts run at DOCUMENT_START, DOCUMENT_END or DOCUMENT_IDLE. The runtime does not provide Android native bridges. Only bundle scripts and websites you trust.
 
 Third-party Rust components and their license texts are listed in THIRD_PARTY_NOTICES.txt.
