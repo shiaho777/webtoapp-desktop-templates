@@ -1,40 +1,35 @@
 # WebToApp desktop templates
 
-Generic Tauri runtimes for WebToApp. The release contains three gzip-compressed executable templates and a manifest. In `templates.json`, `compressedSha256` and `compressed` identify the downloaded gzip file. `sha256` and `bytes` identify the uncompressed executable. The tagged `dist/` directory mirrors the same three archives for CDN access. Always check both hashes and sizes against a trusted manifest.
+WebToApp downloads a launcher for the selected desktop target when you export on Android. It adds a runtime only when the project needs it. Your project stays on the device. No repository, CI account or manual runtime installation is needed for this step.
 
-| Template | Runtime |
-| --- | --- |
-| WINDOWS_X64 | Windows x64 with Microsoft WebView2 |
-| MACOS_ARM64 | Apple silicon with the system WebKit |
-| LINUX_X64 | Linux x86_64 with compatible glibc, GTK 3 and WebKitGTK 4.1 |
+## Release v9.2.0
 
-The Android builder supplies a project-specific icon, metadata and the website or local assets. These blank executables require a matching runtime directory and cannot run standalone. The macOS executable is unsigned so the builder can sign the completed application bundle.
+The [release assets](https://github.com/shiaho777/webtoapp-desktop-templates/releases/tag/v9.2.0) are for WebToApp builds with the matching schema 9 manifest. The launcher files need project-specific data from the builder and cannot run standalone.
 
-Schema 7 adds Gecko via a dedicated desktop Firefox application window and profile. The Android builder provides the matching chrome resources. Set WTA_FIREFOX_BIN to an absolute path for nonstandard Firefox installations. The default engine on each platform is listed above.
+| Target | Default engine | Launcher contents after gzip decompression |
+| --- | --- | --- |
+| WINDOWS_X64 | WebView2 | ZIP with the PE launcher, WebView2 loader, libunwind and notices |
+| MACOS_ARM64 | WKWebView | Mach-O launcher for the Android builder to ad hoc sign after assembly |
+| LINUX_X64 | WebKitGTK 4.1 | ELF launcher for compatible x86-64 glibc and GTK 3 systems |
 
-The runtime supports explicit popup and download policies, private sessions, and click-to-pause refresh countdowns. Downloads are saved under the system Downloads folder or the app data directory for private downloads. Click the timer a second time to resume with the remaining time.
+The default engine uses the platform libraries. Selecting Gecko adds a dedicated unbranded Mozilla release-branch runtime. These builds use a separate profile for the exported application. The engine is independent of any installed browser.
 
-## Building
+| Project or feature | Release asset | Where it is used |
+| --- | --- | --- |
+| Launcher | `<TARGET>.gz` | Every project |
+| Node.js, Python, PHP, Go or Godot | `<TARGET>-<kind>.wtr` | Included with the exported app when needed. WordPress uses PHP. |
+| Gecko | `<TARGET>-gecko.wtr` | Included when selected, including with server apps |
+| Native extension headers and libraries | `<TARGET>-sdk-<kind>.wtr` | Android builder only, for node, python or php |
+| LLVM 19 | `llvm-arm64.wtr` or `llvm-x64.wtr` | Android builder only, selected by phone architecture and shared across targets |
 
-With Rust and the [Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/) installed, run `python3 scripts/desktop/build-template.py` on the corresponding platform. The executable is written under `build/desktop/templates/`. Collect the three executables in that folder. Run `python3 scripts/desktop/pack-templates.py build/desktop/templates dist v9.1.1` to create the archives and a new manifest. Rebuilds can have different hashes depending on the toolchain and system libraries.
+The Android builder pins lengths and SHA-256 digests in its own copy of `templates.json`. It caches complete files only after checking the digest. Engine archives use the WTR1 format inside gzip. Compiler archives use ZIP. The launcher mirror under `dist/` allows fallback to a tagged CDN URL. Large archives are release attachments only.
 
-## Runtime schema 9
+## Rebuilding
 
-For unprotected apps, the runtime reads UTF-8 JSON from `runtime/config.json` next to the executable on Windows and Linux, or under `Contents/Resources` on macOS. It expects `schema`, `identifier`, `name`, `version`, `javaScript`, `zoom` in basis points, optional `userAgent`, and one of `url` or `entry`. Local entry paths are relative to `runtime/www`. The icon is `runtime/icon.png`. Schema 7 also requires `floatingBack`, `overscroll`, `persistCookies`, `freshSession`, `resumeLastPage`, `downloads`, `blockPopups`, `showCountdown` and `scripts` (a list of `code` and `runAt` objects). Optional `background` is an RGB byte array. Optional `refreshSeconds` accepts integers from 5 through 600.
+Build the launcher on each target with Rust, Tauri prerequisites and `scripts/desktop/build-template.py`. For an LLVM-MinGW Windows build with dynamic loader dependencies, include WebView2Loader.dll, libunwind.dll and LICENSE-LLVM.txt under the template directory's windows subdirectory. The Windows executable must retain the 256-pixel ICO resource. Use a fresh output folder for each release.
 
-A floating back button appears when page navigation can go back. Setting overscroll to false disables the root overscroll effect using CSS. These controls require JavaScript and apply to the main frame on the entry origin.
+The portable runtime recipes and package version lists live in `scripts/desktop/portable/`. The Gecko downloads use Mozilla release-branch add-on development artifacts. The SDK generator takes matching target headers, import libraries and system libraries. Its manifest binds each SDK to the exact runtime SHA-256. The Android host supplies the executable musl loader. See `scripts/desktop/prepare-sdk.py`, `scripts/desktop/portable-llvm.py` and `scripts/desktop/pack-templates.py` for the input layout and archive formats.
 
-Private sessions are used when freshSession is true or persistCookies is false. Reading position can be restored on the original web origin for URLs without a query or fragment. Set resumeLastPage only for persistent web sessions with scripting enabled.
+## Sources and licenses
 
-Scripts and timed reloads require JavaScript. They run in the main frame on the configured origin. Enabled user scripts run at DOCUMENT_START, DOCUMENT_END or DOCUMENT_IDLE. The runtime does not provide Android native bridges. Only bundle scripts and websites you trust.
-
-Third-party Rust components and their license texts are listed in THIRD_PARTY_NOTICES.txt.
-
-Schema 9 supports offline activation and protected projects. The local prompt opens before the site. Application icons, file names, public gate labels and the generic runtime remain visible. Use a unique password. A saved local activation can grant access to others using the same OS account. Local use counters are not a licensing server.
-
-Schema 9 supports authenticated HTTP and SOCKS5, PAC routing, host filtering and signed online activation. Proxy secrets and remote verification settings require a password-protected project. HTTPS verification requires a P-256 signature and a fresh nonce on every launch. The PAC evaluator runs in a separate QuickJS context with bounded memory and execution time. Supported directives are DIRECT, PROXY, HTTP and SOCKS5. Hosts with restricted network access should use trusted PAC sources only.
-
-On niri, add the contents of the exported webtoapp-protected.kdl to the active compositor configuration. Protected GTK windows use the app ID io.webtoapp.protected. The rule applies to automatic screenshots and screencasts. The interactive screenshot UI can still capture a user-selected area. X11 clients cannot exclude their window from an arbitrary screen reader.
-
-
-Version 9.1.1 uses matching Android builder assets and the schema 9 envelope. PAC scripts can use dnsResolve, isResolvable, isInNet with hostnames, dnsResolveEx and isResolvableEx. Lookups run through the system resolver within a per-decision time and query budget. The profile launcher hands Gecko a short-lived configuration outside the persistent profile. On Wayland, the unlock window and protected Firefox window share the same app ID as protected GTK webviews. Use the exported niri rule or the supplied Lua window rule for Hyprland versions with Lua configuration. The compositor determines which capture paths are covered.
+See [third-party notices](THIRD_PARTY_NOTICES.txt), [binary origins](scripts/desktop/portable/sources.json) and [source information](SOURCES.md). Third-party code and binaries retain their respective terms. This project is independent of the upstream projects.

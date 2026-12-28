@@ -5,3 +5,11 @@ commands.allow = ["page_action"]
 [[permission]]
 identifier = "allow-unlock"
 commands.allow = ["unlock"]
+
+[[permission]]
+identifier = "allow-notification-schedule"
+commands.allow = ["notification_schedule"]
+
+[[permission]]
+identifier = "allow-desktop-action"
+commands.allow = ["desktop_action", "desktop_exchange"]

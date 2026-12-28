@@ -23,6 +23,7 @@ pub struct Settings {
 }
 
 struct Router {
+    resolver: Arc<super::resolver::Resolver>,
     proxy: Option<Url>,
     settings: Settings,
     script: Option<String>,
@@ -96,7 +97,7 @@ fn resolve(name: String, timeout: Duration) -> String {
     rx.recv_timeout(timeout).unwrap_or_default()
 }
 
-fn pac(script: &str, url: &str, host: &str) -> io::Result<String> {
+fn pac(script: &str, url: &str, host: &str, resolver: Arc<super::resolver::Resolver>) -> io::Result<String> {
     let runtime = rquickjs::Runtime::new().map_err(|_| invalid())?;
     runtime.set_memory_limit(16 * 1024 * 1024);
     runtime.set_max_stack_size(384 * 1024);
@@ -122,7 +123,12 @@ fn pac(script: &str, url: &str, host: &str) -> io::Result<String> {
             }
             let before = Instant::now();
             let remaining = Duration::from_secs(3).saturating_sub(start.elapsed());
-            let result = resolve(name.clone(), remaining.min(Duration::from_secs(2)));
+            let budget = remaining.min(Duration::from_secs(2));
+            let result = match resolver.lookup(&name,budget) {
+                Ok(Some(items)) => items.iter().map(ToString::to_string).collect::<Vec<_>>().join(";"),
+                Ok(None) => resolve(name.clone(), budget.saturating_sub(before.elapsed())),
+                Err(_) => String::new(),
+            };
             waited.fetch_add(before.elapsed().as_micros() as u64, Ordering::Relaxed);
             answers.insert(name, result.clone());
             result
@@ -185,7 +191,7 @@ impl Router {
         let Some(script) = &self.script else {
             return Ok(vec![self.proxy.clone()]);
         };
-        let result = pac(script, url.as_str(), host)?;
+        let result = pac(script, url.as_str(), host, self.resolver.clone())?;
         let mut routes = Vec::new();
         for value in result
             .split(';')
@@ -251,19 +257,28 @@ impl Router {
             );
         }
         let mut selected = None;
+        let mapped = self.resolver.mapped(host);
+        let destination = mapped.map(|ip| ip.to_string());
+        let destination = destination.as_deref().unwrap_or(host);
         for proxy in self.choices(&url, host)? {
-            let (server, service) = match &proxy {
-                Some(p) => (
+            let connected = match &proxy {
+                Some(p) => connect(
                     p.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']),
                     p.port_or_known_default().ok_or_else(invalid)?,
                 ),
-                None => (host, port),
+                None => match self.resolver.lookup(host,Duration::from_secs(4)) {
+                    Ok(Some(ips)) => ips.into_iter().take(4)
+                        .find_map(|ip| connect(&ip.to_string(),port).ok())
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
+                    Ok(None) => connect(host,port),
+                    Err(e) => Err(e),
+                },
             };
-            let Ok(mut stream) = connect(server, service) else {
+            let Ok(mut stream) = connected else {
                 continue;
             };
             if proxy.as_ref().is_some_and(|p| p.scheme() == "socks5")
-                && socks(&mut stream, host, port, &self.settings).is_err()
+                && socks(&mut stream, destination, port, &self.settings).is_err()
             {
                 continue;
             }
@@ -278,7 +293,18 @@ impl Router {
         if tunnel && !http {
             browser.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         } else {
-            let path = if http {
+            let routed;
+            let path = if http && mapped.is_some() {
+                let ip = mapped.ok_or_else(invalid)?;
+                routed = if tunnel {
+                    std::net::SocketAddr::new(ip, port).to_string()
+                } else {
+                    let mut direct = url.clone();
+                    direct.set_ip_host(ip).map_err(|_| invalid())?;
+                    direct.to_string()
+                };
+                routed.as_str()
+            } else if http {
                 target
             } else {
                 &url[url::Position::BeforePath..]
@@ -328,7 +354,7 @@ impl Router {
     }
 }
 
-fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+pub(crate) fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     for addr in (host, port).to_socket_addrs()?.take(4) {
         if let Ok(socket) = TcpStream::connect_timeout(&addr, Duration::from_secs(6)) {
             socket.set_read_timeout(Some(Duration::from_secs(12)))?;
@@ -401,6 +427,7 @@ fn socks(socket: &mut TcpStream, host: &str, port: u16, config: &Settings) -> io
 pub fn start(project: &mut super::Project) -> Result<(), Box<dyn std::error::Error>> {
     let settings = project.routing.take().unwrap_or_default();
     let mut router = Router {
+        resolver: Arc::new(super::resolver::Resolver::new(project)?),
         settings,
         proxy: project.proxy.take(),
         script: None,
@@ -456,7 +483,7 @@ pub fn start(project: &mut super::Project) -> Result<(), Box<dyn std::error::Err
             }
         }
     }
-    if router.proxy.is_none() && router.script.is_none() && router.deny.is_empty() {
+    if router.proxy.is_none() && router.script.is_none() && router.deny.is_empty() && !router.resolver.required(project.gecko) {
         return Ok(());
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))?;

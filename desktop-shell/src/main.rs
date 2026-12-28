@@ -1,11 +1,27 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod access;
+mod actions;
+mod engine;
+mod game;
+mod google;
+mod integration;
 mod gecko;
-#[cfg(target_os = "linux")]
-mod privacy;
+mod media;
+mod native;
+mod power;
 mod remote;
+mod push;
+mod offline;
+mod webpush;
+mod schedule;
+#[cfg(target_os="linux")]
+mod distributor;
+mod feed;
+mod resolver;
 mod route;
+mod server;
+mod storage;
 
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -24,12 +40,21 @@ struct Project {
     fullscreen: bool,
     zoom_enabled: bool,
     private_downloads: bool,
-    anti_capture: bool,
     cache_enabled: bool,
     dom_storage: bool,
     autoplay: bool,
     third_party_cookies: bool,
     proxy: Option<tauri::Url>,
+    push: Option<push::Settings>,
+    #[serde(skip)]
+    delegated_stream: bool,
+    google: Option<google::Client>,
+    #[serde(default)]
+    diagnostics: bool,
+    documents: Option<storage::Documents>,
+    link_hosts: Option<Vec<String>>,
+    #[serde(skip)]
+    site_origin: Option<String>,
     routing: Option<route::Settings>,
     cleartext_hosts: Option<Vec<String>>,
     bootstrap: Option<String>,
@@ -78,7 +103,7 @@ fn initialization(target: &WebviewUrl, project: &Project) -> Result<Vec<String>,
     let scope = match target {
         WebviewUrl::External(url) => format!(
             "location.origin === {}",
-            serde_json::to_string(&url.origin().ascii_serialization())?
+            serde_json::to_string(&project.site_origin.clone().unwrap_or_else(||url.origin().ascii_serialization()))?
         ),
         WebviewUrl::App(_) if cfg!(windows) => {
             "location.origin === 'http://tauri.localhost'".into()
@@ -93,7 +118,35 @@ fn initialization(target: &WebviewUrl, project: &Project) -> Result<Vec<String>,
     let scoped =
         |body: &str| format!("(() => {{ if (window !== top || !({scope})) return;\n{body}\n}})();");
     if let Some(source) = &project.bootstrap {
-        scripts.push(scoped(&format!("({source})({});", project.page)));
+        let mut page = project.page.clone();
+        if let Some(data) = page.as_object_mut() {
+            data.remove("network");
+            if project.gecko {
+                if let Some(recovery) = data.get_mut("recovery").and_then(|v| v.as_object_mut()) {
+                    recovery.insert("nativeNavigation".into(), serde_json::json!(true));
+                }
+            }
+        }
+        scripts.push(scoped(&format!("({source})({page});")));
+    }
+    if !project.gecko {
+        let recovery = &project.page["recovery"];
+        if let Some(mirrors) = recovery["urls"].as_array() {
+            for pair in mirrors.windows(2) {
+                let current = serde_json::to_string(&pair[0])?;
+                let next = serde_json::to_string(&pair[1])?;
+                let client = recovery["client"] == true;
+                let server = recovery["server"] == true;
+                scripts.push(format!(r#"(() => {{
+                    if (window !== top || location.href !== {current}) return;
+                    document.addEventListener("DOMContentLoaded", () => {{
+                        const code = performance.getEntriesByType("navigation")[0]?.responseStatus;
+                        if (({client} && code >= 400 && code < 500) || ({server} && code >= 500 && code < 600))
+                            location.replace({next});
+                    }}, {{once:true}});
+                }})();"#));
+            }
+        }
     }
     if project.resume_last_page {
         let WebviewUrl::External(entry) = target else {
@@ -167,7 +220,7 @@ const dim = () => {
   }, 3000);
 };
 const previousDocument = history.length > 1 && typeof nav?.canGoBack !== 'boolean';
-const canReturn = () => nav?.canGoBack || previousDocument || position > 0;
+const canReturn = () => nav?.canGoBack || previousDocument || position > 0 || document.documentElement?.hasAttribute('data-wta-back-at-root');
 const update = () => {
   if (!canReturn()) {
     button.remove();
@@ -180,7 +233,7 @@ const update = () => {
 };
 button.addEventListener('click', event => {
   event.stopPropagation();
-  if (canReturn()) history.back();
+  if (canReturn() && document.dispatchEvent(new CustomEvent('wta:navigate-back',{cancelable:true}))) history.back();
 });
 button.addEventListener('pointerenter', show);
 button.addEventListener('pointerleave', dim);
@@ -374,11 +427,19 @@ fn configure_window<'a, M: Manager<tauri::Wry>>(
     project: std::sync::Arc<Project>,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, M> {
     let mut builder = builder.incognito(project.fresh_session || !project.persist_cookies);
+    if project.java_script && project.page["desktop"]["inbox"].is_object() {
+        builder = builder.disable_drag_drop_handler();
+    }
     let nav = project.clone();
     builder = builder
         .zoom_hotkeys_enabled(project.zoom_enabled)
-        .content_protected(project.anti_capture)
         .on_navigation(move |url| permits(&nav, url));
+    if project.entry.is_some() {
+        let isolate = project.page["network"]["isolate"] == true;
+        builder = builder.on_web_resource_request(move |request, response| {
+            media::serve(&request, response, isolate);
+        });
+    }
     if let Some(proxy) = &project.proxy {
         builder = builder.proxy_url(proxy.clone());
     }
@@ -401,6 +462,9 @@ fn configure_window<'a, M: Manager<tauri::Wry>>(
             } => {
                 if !downloads || (!permits(&policy, &url) && url.scheme() != "data") {
                     return false;
+                }
+                if storage::shared_downloads(&policy) {
+                    return storage::downloads(&policy).is_ok_and(|dir| save_target(destination,&dir));
                 }
                 let directory = if private {
                     view.path()
@@ -430,11 +494,6 @@ fn configure_window<'a, M: Manager<tauri::Wry>>(
             .window_features(features);
             match configure_window(child, app.clone(), project.clone()).build() {
                 Ok(window) => {
-                    #[cfg(target_os = "linux")]
-                    if project.anti_capture && privacy::protect(&window).is_err() {
-                        let _ = window.close();
-                        return NewWindowResponse::Deny;
-                    }
                     NewWindowResponse::Create { window }
                 }
                 Err(error) => {
@@ -539,8 +598,29 @@ fn page_action(
     }
 }
 
+fn incoming_url(project: &mut Project) {
+    let Some(hosts) = project.link_hosts.take() else { return };
+    let Some(entry) = project.url.as_deref().and_then(|s|tauri::Url::parse(s).ok()) else { return };
+    let Some(arg) = std::env::args_os().nth(1).and_then(|s|s.into_string().ok()) else { return };
+    if arg.len()>16384 || arg.chars().any(char::is_control) { return; }
+    let Ok(link) = tauri::Url::parse(&arg) else { return };
+    let Some(host) = link.host_str() else { return };
+    if !matches!(link.scheme(),"https"|"http") || !permits(project,&link) ||
+        !link.username().is_empty() || link.password().is_some() { return; }
+    let custom = link.scheme()=="https" && link.port().is_none() && hosts.iter().any(|h|h==host);
+    if link.origin()!=entry.origin() && !custom { return; }
+    project.site_origin = Some(entry.origin().ascii_serialization());
+    project.url = Some(link.to_string());
+    project.resume_last_page = false;
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let root = runtime_path()?;
+    let mode = std::env::args_os().nth(1);
+    let scheduled = mode.as_deref()==Some(std::ffi::OsStr::new("--webtoapp-notifications"));
+    let preferences = mode.as_deref()==Some(std::ffi::OsStr::new("--webtoapp-notice-settings"));
+    let distribution=cfg!(target_os="linux") && mode.as_deref()==Some(std::ffi::OsStr::new("--webtoapp-unifiedpush"));
+    if (scheduled || preferences || distribution) && root.join("access.json").try_exists()? {return Ok(());}
     let Some((config, key)) = access::read(&root)? else {
         return Ok(());
     };
@@ -568,7 +648,65 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("Invalid desktop project identity or schema".into());
     }
+    #[cfg(target_os="linux")]
+    if distribution {return offline::receive(project);}
+    if scheduled || preferences {
+        return offline::dispatch(project, scheduled);
+    }
+    let _notification_session = match offline::session(&mut project, key.is_some()) {
+        Ok(session)=>session,
+        Err(error)=>{eprintln!("Notification session unavailable: {error}");None}
+    };
+    if mode.as_deref()==Some(std::ffi::OsStr::new("--webtoapp-notification-click")) {
+        if let (Some(base),Some(raw))=(project.url.as_deref().and_then(|url|tauri::Url::parse(url).ok()),std::env::args_os().nth(2)) {
+            if let Some(link)=raw.to_str().and_then(|s|base.join(s).ok()) {
+                if matches!(link.scheme(),"https"|"http") && link.origin()==base.origin() &&
+                    link.username().is_empty() && link.password().is_none() && permits(&project,&link) {
+                    project.url=Some(link.to_string());
+                    project.resume_last_page=false;
+                }
+            }
+        }
+    } else {
+        incoming_url(&mut project);
+    }
+    let failure = project.page.as_object_mut().and_then(|page| page.remove("serverError"));
+    let power = power::Power::new(project.page["power"]["enabled"] == true && project.page["power"]["cpu"] == true);
+    let game = project.page.get("game").is_some();
+    let startup = if game {
+        game::launch(&root,&mut project,key.as_ref()).map(|()| None)
+    } else {
+        server::launch(&root,&mut project,key.as_ref())
+    };
+    let mut service = match startup {
+        Ok(_) if game => return Ok(()),
+        Ok(service) => service,
+        Err(error) => {
+            let Some(message) = failure.as_ref().and_then(|value| value.as_str()) else {
+                return Err(error);
+            };
+            eprintln!("Project startup: {error}");
+            let message = serde_json::to_string(message)?;
+            let script = format!(r#"document.addEventListener("DOMContentLoaded",()=>{{
+                document.body.style.cssText="margin:0;display:grid;place-items:center;height:100vh;color-scheme:light dark;font:16px/1.8 system-ui";
+                const text=document.createElement("div");
+                text.style.cssText="white-space:pre-wrap;max-width:80vw";
+                text.textContent={message};
+                document.body.append(text);
+            }},{{once:true}});"#);
+            let mut context = tauri::generate_context!();
+            context.config_mut().identifier = project.identifier;
+            let name = project.name;
+            tauri::Builder::default().setup(move |app| {
+                WebviewWindowBuilder::new(app, "startup", WebviewUrl::External("about:blank".parse()?))
+                    .title(name).inner_size(540., 240.).initialization_script(&script).build()?;
+                Ok(())
+            }).run(context)?;
+            return Ok(());
+        }
+    };
     route::start(&mut project)?;
+    let desktop_access = actions::DesktopAccess::prepare(&mut project)?;
     let mut menu_key = None;
     if project.page["modules"]
         .as_array()
@@ -582,14 +720,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         menu_key = Some(hex::encode(bytes));
         project.page["menuKey"] = serde_json::json!(menu_key);
     }
-    #[cfg(target_os = "linux")]
-    if project.anti_capture {
-        gtk::glib::set_prgname(Some("io.webtoapp.protected"));
-    }
     let mut context = tauri::generate_context!();
     context.package_info_mut().name = project.name.clone();
-    context.package_info_mut().version = project.version.parse()?;
-    context.config_mut().version = Some(project.version.clone());
     context.config_mut().identifier = project.identifier.clone();
     context.config_mut().product_name = Some(project.name.clone());
     let target = match (project.entry.clone(), project.url.clone()) {
@@ -613,9 +745,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err("Expected a single website source".into()),
     };
+    let exchange = integration::Exchange::prepare(&mut project)?;
+    push::start(&mut project,exchange.notifications.clone())?;
     if project.gecko {
+        if let Some(pack) = project.page.as_object_mut().and_then(|page| page.remove("browserPack")) {
+            let pack: engine::Pack = serde_json::from_value(pack)?;
+            let data = dirs::data_local_dir().ok_or("Missing data folder")?.join(&project.identifier);
+            let browser = pack.install(&root,&data,"GECKO")?;
+            return gecko::launch(&browser.binary, &root, &project, key, power, exchange);
+        }
         if let Some(exe) = gecko::executable() {
-            return gecko::launch(&exe, &root, &project, key);
+            return gecko::launch(&exe, &root, &project, key, power, exchange);
         }
         let name = project.name;
         tauri::Builder::default().setup(move |app| {
@@ -635,12 +775,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let icon = tauri::image::Image::from_path(root.join("icon.png"))?;
     let builder = tauri::Builder::default()
         .manage(MenuKey(menu_key))
-        .invoke_handler(tauri::generate_handler![page_action])
+        .manage(desktop_access)
+        .manage(exchange.clone())
+        .manage(std::sync::Mutex::new(power))
+        .invoke_handler(tauri::generate_handler![page_action, actions::desktop_action, integration::desktop_exchange])
         .setup(move |app| {
-            if app.state::<MenuKey>().0.is_some() {
-                let capability = tauri::ipc::CapabilityBuilder::new("desktop-page-menu")
-                    .window("main")
-                    .permission("allow-page-action");
+            let menu = app.state::<MenuKey>().0.is_some();
+            let desktop = app.state::<actions::DesktopAccess>().enabled();
+            if menu || desktop {
+                let mut capability = tauri::ipc::CapabilityBuilder::new("desktop-page-menu").window("main");
+                if menu {
+                    capability = capability.permission("allow-page-action");
+                }
+                if desktop {
+                    capability = capability.permission("allow-desktop-action");
+                }
                 let capability = if let WebviewUrl::External(url) = &target {
                     capability
                         .local(false)
@@ -664,6 +813,43 @@ fn main() -> Result<(), Box<dyn Error>> {
                 app.handle().clone(),
                 project.clone(),
             );
+            let recovery = &project.page["recovery"];
+            let timeout = recovery["timeout"].as_u64().unwrap_or(0).min(300);
+            if timeout > 0 && project.url.is_some() {
+                let mut chain = Vec::new();
+                for raw in project.url.iter().map(String::as_str).chain(
+                    recovery["urls"].as_array().into_iter().flatten().filter_map(|v| v.as_str())
+                ) {
+                    let url = tauri::Url::parse(raw)?;
+                    if !matches!(url.scheme(),"https" | "http") || !permits(&project,&url)
+                        || !url.username().is_empty() || url.password().is_some() {
+                        return Err("Invalid failover URL".into());
+                    }
+                    chain.push(url);
+                }
+                let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                builder = builder.on_page_load(move |window, payload| {
+                    use std::sync::atomic::Ordering;
+                    let serial = generation.fetch_add(1,Ordering::SeqCst) + 1;
+                    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                        return;
+                    }
+                    let Some(pair) = chain.windows(2).find(|pair| &pair[0] == payload.url()) else {
+                        return;
+                    };
+                    let window = window.clone();
+                    let next = pair[1].clone();
+                    let generation = generation.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(timeout));
+                        if generation.load(Ordering::SeqCst) == serial {
+                            if let Err(error) = window.navigate(next) {
+                                eprintln!("Failover: {error}");
+                            }
+                        }
+                    });
+                });
+            }
             for script in scripts {
                 builder = builder.initialization_script(script);
             }
@@ -680,12 +866,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 })
                 .build()?;
+            let notices = app.state::<std::sync::Arc<integration::Exchange>>().notifications.clone();
+            if notices.enabled { let _ = notices.window.set(window.clone()); }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                #[cfg(target_os = "linux")]
-                if project.anti_capture {
-                    privacy::protect(&window)?;
-                }
                 #[cfg(target_os = "linux")]
                 let autoplay = project.autoplay;
                 #[cfg(target_os = "linux")]
@@ -721,9 +905,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         });
-    #[cfg(target_os = "linux")]
-    builder.build(context)?.run(network_cache::handle);
-    #[cfg(not(target_os = "linux"))]
-    builder.run(context)?;
+    builder.build(context)?.run(move |_app,event| {
+        #[cfg(target_os="macos")]
+        if let tauri::RunEvent::Opened { urls } = &event {
+            for url in urls {
+                if let Ok(path) = url.to_file_path() { exchange.insert(path); }
+            }
+        }
+        if matches!(&event,tauri::RunEvent::Exit) {
+            _app.state::<std::sync::Mutex<power::Power>>().lock().unwrap_or_else(|e|e.into_inner()).set(false);
+            drop(service.take());
+        }
+        #[cfg(target_os = "linux")]
+        network_cache::handle(_app,event);
+    });
     Ok(())
 }

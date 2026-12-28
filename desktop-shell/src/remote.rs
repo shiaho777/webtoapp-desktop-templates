@@ -135,7 +135,7 @@ struct Signed<'a> {
     url: Option<&'a str>,
 }
 
-fn device_id(dir: &Path) -> Option<String> {
+pub(crate) fn device_id(dir: &Path) -> Option<String> {
     std::fs::create_dir_all(dir).ok()?;
     let file = dir.join("device-id");
     if !file.exists() {

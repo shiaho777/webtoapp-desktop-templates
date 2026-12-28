@@ -2,6 +2,7 @@ use super::{initialization, Project, Site};
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::{Url, WebviewUrl};
@@ -37,10 +38,14 @@ pub fn executable() -> Option<PathBuf> {
     paths.into_iter().find(|p| p.is_absolute() && p.is_file())
 }
 
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
 fn local_site(
     root: &Path,
     entry: &str,
     key: Option<super::access::Key>,
+    isolate: bool,
 ) -> Result<Url, Box<dyn Error>> {
     let site = Site(root.join("www").canonicalize()?, key);
     site.file(entry).ok_or("Missing web entry")?;
@@ -65,20 +70,61 @@ fn local_site(
             let name = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
                 .decode_utf8()
                 .ok();
-            let Some((name, bytes)) = name
-                .filter(|_| allowed)
-                .and_then(|n| site.read(&n).map(|bytes| (n, bytes)))
-            else {
-                let _ = request.respond(Response::empty(404));
+            let Some(name) = name.filter(|_| allowed) else {
+                let _ = request.respond(Response::empty(403));
                 continue;
             };
+            let mut file: Box<dyn ReadSeek> = if site.1.is_some() {
+                let Some(bytes) = site.read(&name) else {
+                    let _ = request.respond(Response::empty(404));
+                    continue;
+                };
+                Box::new(Cursor::new(bytes))
+            } else {
+                let Some(file) = site.file(&name).and_then(|path| fs::File::open(path).ok()) else {
+                    let _ = request.respond(Response::empty(404));
+                    continue;
+                };
+                Box::new(file)
+            };
+            let Ok(length) = file.seek(SeekFrom::End(0)) else {
+                let _ = request.respond(Response::empty(500));
+                continue;
+            };
+            let length = length as usize;
             let mime = mime_guess::from_path(name.as_ref()).first_or_octet_stream();
-            let response = Response::from_data(bytes)
-                .with_header(Header::from_bytes("Content-Type", mime.as_ref()).unwrap())
-                .with_header(
-                    Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
-                )
-                .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
+            let mut headers = vec![
+                Header::from_bytes("Content-Type", mime.as_ref()).unwrap(),
+                Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+                Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
+                Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+            ];
+            if site.1.is_some() {
+                headers.push(Header::from_bytes("Cache-Control", "no-store").unwrap());
+            }
+            if isolate {
+                headers.push(Header::from_bytes("Cross-Origin-Opener-Policy", "same-origin").unwrap());
+                headers.push(Header::from_bytes("Cross-Origin-Embedder-Policy", "require-corp").unwrap());
+            }
+            let range = request.headers().iter().find(|h| h.field.equiv("Range"));
+            let (status, selection) = if let Some(header) = range {
+                let Some(part) = super::media::selection(header.value.as_str(), length) else {
+                    let _ = request.respond(Response::empty(416).with_header(
+                        Header::from_bytes("Content-Range", format!("bytes */{length}")).unwrap()));
+                    continue;
+                };
+                headers.push(Header::from_bytes("Content-Range",
+                    format!("bytes {}-{}/{length}", part.start, part.end - 1)).unwrap());
+                (206, part)
+            } else {
+                (200, 0..length)
+            };
+            if file.seek(SeekFrom::Start(selection.start as u64)).is_err() {
+                let _ = request.respond(Response::empty(500));
+                continue;
+            }
+            let count = selection.len();
+            let response = Response::new(tiny_http::StatusCode(status), headers, file.take(count as u64), Some(count), None);
             let _ = request.respond(response);
         }
     });
@@ -90,6 +136,8 @@ pub fn launch(
     root: &Path,
     project: &Project,
     key: Option<super::access::Key>,
+    mut power: super::power::Power,
+    exchange: std::sync::Arc<super::integration::Exchange>,
 ) -> Result<(), Box<dyn Error>> {
     let data = dirs::data_local_dir()
         .ok_or("Missing data folder")?
@@ -104,20 +152,32 @@ pub fn launch(
         .unwrap_or_else(|| data.join("gecko"));
     fs::create_dir_all(&profile)?;
     let target = match (&project.entry, &project.url) {
-        (Some(entry), None) => local_site(root, entry, key)?,
+        (Some(entry), None) => local_site(root, entry, key, project.page["network"]["isolate"] == true)?,
         (None, Some(address)) => Url::parse(address)?,
         _ => return Err("Invalid Gecko entry".into()),
     };
     let scripts = initialization(&WebviewUrl::External(target.clone()), project)?;
+    let launch_dir = tempfile::Builder::new().prefix("wta-launch-").tempdir()?;
+    let background = project.page["desktop"]["bridge"]["notificationPersistent"] == true && project.page["power"].is_object();
+    let flag = launch_dir.path().join("power");
     let options = json!({
+        "powerFile":background.then_some(&flag),
+        "exchange":exchange.gecko()?,
+        "trusted":project.site_origin.clone().unwrap_or_else(||target.origin().ascii_serialization()),
+        "orientation":project.page["desktop"]["bridge"]["orientation"] == true,
         "url": target.as_str(), "name": project.name, "scripts": scripts,
         "zoom": project.zoom, "fullscreen": project.fullscreen,
         "zoomEnabled": project.zoom_enabled, "blockPopups": project.block_popups,
         "downloads": project.downloads, "cleartextHosts": project.cleartext_hosts,
-        "protect":project.anti_capture, "privateDownloads":project.private_downloads,
+        "privateDownloads":project.private_downloads,
         "menuKey": project.page["menuKey"],
+        "desktopKey": project.page["desktopKey"],
+        "recovery": project.page["recovery"],
+        "back": project.page["desktop"]["back"],
         "local": project.entry.is_some(), "background": project.background
     });
+    let shared = super::storage::shared_downloads(project);
+    let download_dir = if shared { super::storage::downloads(project)? } else { data.join("Downloads") };
     let mut prefs = json!({
         "toolkit.defaultChromeURI": "chrome://webtoapp/content/main.xhtml",
         "browser.chromeURL": "chrome://webtoapp/content/main.xhtml",
@@ -128,14 +188,16 @@ pub fn launch(
         "dom.storage.enabled": project.dom_storage,
         "javascript.enabled": project.java_script,
         "browser.download.useDownloadDir": true,
-        "browser.download.folderList": if project.private_downloads {2} else {1},
-        "browser.download.dir": data.join("Downloads"),
+        "browser.download.folderList": if project.private_downloads || shared {2} else {1},
+        "browser.download.dir": download_dir,
         "browser.shell.checkDefaultBrowser": false,
         "media.autoplay.default": if project.autoplay {0} else {1},
         "network.proxy.type": 5,
         "network.proxy.no_proxies_on": "localhost, 127.0.0.1, ::1",
         "browser.sessionstore.resume_from_crash": false,
-        "browser.formfill.enable": !ephemeral,
+        "browser.formfill.enable": !ephemeral && project.page["network"]["autofill"] == true,
+        "signon.rememberSignons": !ephemeral && project.page["network"]["logins"] == true,
+        "signon.autofillForms": !ephemeral && project.page["network"]["logins"] == true,
         "browser.cache.offline.enable": project.cache_enabled && !ephemeral,
         "network.dns.disablePrefetch": project.proxy.is_some(),
         "network.prefetch-next": project.proxy.is_none(),
@@ -144,6 +206,29 @@ pub fn launch(
         "dom.security.https_only_mode": false,
         "general.useragent.override": project.user_agent
     });
+    let network = &project.page["network"];
+    if let Some(raw) = network["doh"].as_str() {
+        let address = Url::parse(raw)?;
+        if address.scheme() != "https" || address.host().is_none() ||
+            !address.username().is_empty() || address.password().is_some() || address.fragment().is_some() {
+            return Err("Invalid DNS endpoint".into());
+        }
+        prefs["network.trr.mode"] = json!(if network["strict"] == true { 3 } else { 2 });
+        prefs["network.trr.uri"] = json!(address.as_str());
+        prefs["network.trr.custom_uri"] = json!(address.as_str());
+        prefs["network.trr.confirmationNS"] = json!("skip");
+        prefs["network.dns.echconfig.enabled"] = json!(network["ech"] == true);
+        prefs["network.dns.http3_echconfig.enabled"] = json!(network["ech"] == true);
+    } else {
+        prefs["network.trr.mode"] = json!(5);
+        prefs["network.trr.uri"] = json!("");
+        prefs["network.trr.custom_uri"] = json!("");
+    }
+    prefs["dom.indexedDB.enabled"] = json!(network["database"] != false);
+    prefs["geo.enabled"] = json!(network["geo"] != false);
+    prefs["dom.webnotifications.enabled"] = json!(network["notifications"] != false);
+    prefs["network.http.http3.enable"] = json!(project.proxy.is_none() || network["http3"] == true);
+    prefs["dom.ipc.processPrelaunch.enabled"] = json!(network["optimize"] == true);
     if let Some(proxy) = &project.proxy {
         let host = proxy.host_str().ok_or("Missing proxy host")?;
         let port = proxy.port_or_known_default().ok_or("Missing proxy port")?;
@@ -165,7 +250,6 @@ pub fn launch(
         }
     }
     fs::write(profile.join("user.js"), source)?;
-    let launch_dir = tempfile::Builder::new().prefix("wta-launch-").tempdir()?;
     let config = launch_dir.path().join("webtoapp.json");
     fs::write(&config, serde_json::to_vec(&options)?)?;
     let mut command = Command::new(exe);
@@ -176,16 +260,49 @@ pub fn launch(
         .arg("-no-remote")
         .arg("-profile")
         .arg(&profile);
-    #[cfg(target_os = "linux")]
-    if project.anti_capture {
-        command
-            .env("MOZ_APP_REMOTINGNAME", "io.webtoapp.protected")
-            .arg("--name")
-            .arg("io.webtoapp.protected");
-    }
     #[cfg(target_os = "windows")]
     command.arg("-wait-for-browser");
-    let status = command.status();
+    let mut child = super::storage::spawn(&mut command,project,"gecko",&data)?;
+    #[cfg(target_os="macos")]
+    let mut events = if exchange.enabled() {
+        let mut ctx = tauri::generate_context!();
+        ctx.config_mut().identifier = project.identifier.clone();
+        Some(tauri::Builder::default().build(ctx)?)
+    } else { None };
+    let monitor = background || cfg!(target_os="macos") && exchange.enabled();
+    let status = if monitor {
+        let mut previous = None;
+        loop {
+            if let Some(code) = child.try_wait()? { break Ok(code); }
+            #[cfg(target_os="macos")]
+            if let Some(app) = events.as_mut() {
+                let receiver = exchange.clone();
+                app.run_iteration(move |_,event| {
+                    if let tauri::RunEvent::Opened { urls } = event {
+                        for url in urls {
+                            if let Ok(path) = url.to_file_path() { receiver.insert(path); }
+                        }
+                    }
+                });
+            }
+            if !background {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                continue;
+            }
+            match fs::read(&flag) {
+                Ok(bytes) if bytes == b"1" || bytes == b"0" => {
+                    let current = bytes == b"1";
+                    if previous != Some(current) {
+                        power.set(current);
+                        previous = Some(current);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => (),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    } else { child.wait() };
     launch_dir.close()?;
     if !status?.success() {
         return Err("Firefox failed to run the project".into());
