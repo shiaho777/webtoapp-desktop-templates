@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read, Write},
-    net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs},
+    net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -12,6 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::Url;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream as Socket,
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
+
+pub(crate) trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
+pub(crate) type Stream = Box<dyn Connection>;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -22,9 +32,11 @@ pub struct Settings {
     pub bypass: Vec<String>,
 }
 
-struct Router {
+pub(crate) struct Router {
+    transport: Option<Arc<super::web_transport::Transport>>,
     resolver: Arc<super::resolver::Resolver>,
     proxy: Option<Url>,
+    proxy_tls: Option<TlsConnector>,
     settings: Settings,
     script: Option<String>,
     deny: HashSet<String>,
@@ -97,7 +109,12 @@ fn resolve(name: String, timeout: Duration) -> String {
     rx.recv_timeout(timeout).unwrap_or_default()
 }
 
-fn pac(script: &str, url: &str, host: &str, resolver: Arc<super::resolver::Resolver>) -> io::Result<String> {
+fn pac(
+    script: &str,
+    url: &str,
+    host: &str,
+    resolver: Arc<super::resolver::Resolver>,
+) -> io::Result<String> {
     let runtime = rquickjs::Runtime::new().map_err(|_| invalid())?;
     runtime.set_memory_limit(16 * 1024 * 1024);
     runtime.set_max_stack_size(384 * 1024);
@@ -124,8 +141,12 @@ fn pac(script: &str, url: &str, host: &str, resolver: Arc<super::resolver::Resol
             let before = Instant::now();
             let remaining = Duration::from_secs(3).saturating_sub(start.elapsed());
             let budget = remaining.min(Duration::from_secs(2));
-            let result = match resolver.lookup(&name,budget) {
-                Ok(Some(items)) => items.iter().map(ToString::to_string).collect::<Vec<_>>().join(";"),
+            let result = match resolver.lookup(&name, budget) {
+                Ok(Some(items)) => items
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(";"),
                 Ok(None) => resolve(name.clone(), budget.saturating_sub(before.elapsed())),
                 Err(_) => String::new(),
             };
@@ -146,21 +167,26 @@ fn pac(script: &str, url: &str, host: &str, resolver: Arc<super::resolver::Resol
 fn endpoint(method: &str, address: &str) -> io::Result<Url> {
     let scheme = match method {
         "PROXY" | "HTTP" => "http",
+        "HTTPS" => "https",
         "SOCKS5" => "socks5",
         _ => return Err(invalid()),
     };
     let url = Url::parse(&format!("{scheme}://{address}")).map_err(|_| invalid())?;
-    if url.host().is_none()
-        || url.port_or_known_default().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    if !valid_proxy(&url) {
         return Err(invalid());
     }
     Ok(url)
+}
+
+pub(crate) fn valid_proxy(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "socks5")
+        && url.host().is_some()
+        && url.port_or_known_default().is_some_and(|port| port != 0)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "" | "/")
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 impl Router {
@@ -213,7 +239,142 @@ impl Router {
         Ok(routes)
     }
 
-    fn handle(&self, mut browser: TcpStream) -> io::Result<()> {
+    pub(crate) fn udp_targets(
+        &self,
+        url: &Url,
+        port: u16,
+    ) -> io::Result<Vec<std::net::SocketAddr>> {
+        let host = url.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']);
+        if self.blocked(host) || !matches!(self.choices(url, host)?.first(), Some(None)) {
+            return Ok(Vec::new());
+        }
+        Ok(match self.resolver.lookup(host, Duration::from_secs(4))? {
+            Some(ips) => ips
+                .into_iter()
+                .take(4)
+                .map(|ip| std::net::SocketAddr::new(ip, port))
+                .collect(),
+            None => (host, port).to_socket_addrs()?.take(4).collect(),
+        })
+    }
+
+    fn connect_route(&self, host: &str, port: u16, proxy: Option<&Url>) -> io::Result<TcpStream> {
+        if let Some(p) = proxy {
+            let mut stream = connect(
+                p.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']),
+                p.port_or_known_default().ok_or_else(invalid)?,
+            )?;
+            if p.scheme() == "socks5" {
+                let mapped = self.resolver.mapped(host).map(|ip| ip.to_string());
+                socks(
+                    &mut stream,
+                    mapped.as_deref().unwrap_or(host),
+                    port,
+                    &self.settings,
+                )?;
+            }
+            return Ok(stream);
+        }
+        match self.resolver.lookup(host, Duration::from_secs(4))? {
+            Some(ips) => ips
+                .into_iter()
+                .take(4)
+                .find_map(|ip| connect(&ip.to_string(), port).ok())
+                .ok_or_else(|| io::ErrorKind::NotConnected.into()),
+            None => connect(host, port),
+        }
+    }
+
+    async fn dial(self: &Arc<Self>, url: &Url) -> io::Result<Option<(Stream, bool)>> {
+        let host = url.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']);
+        let port = url.port_or_known_default().ok_or_else(invalid)?;
+        let routes = if self.script.is_some() {
+            let router = self.clone();
+            let url = url.clone();
+            let name = host.to_owned();
+            tokio::task::spawn_blocking(move || router.choices(&url, &name)).await??
+        } else {
+            self.choices(url, host)?
+        };
+        for proxy in routes {
+            let router = self.clone();
+            let name = host.to_owned();
+            let route = proxy.clone();
+            let connected = tokio::task::spawn_blocking(move || {
+                router.connect_route(&name, port, route.as_ref())
+            })
+            .await?;
+            let Ok(stream) = connected else { continue };
+            stream.set_nonblocking(true)?;
+            let socket = Socket::from_std(stream)?;
+            socket.set_nodelay(true)?;
+            if let Some(p) = proxy.as_ref().filter(|p| p.scheme() == "https") {
+                let connector = self.proxy_tls.as_ref().ok_or_else(invalid)?;
+                let host = p.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']);
+                let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+                    .map_err(|_| invalid())?;
+                match timeout(Duration::from_secs(15), connector.connect(name, socket)).await {
+                    Ok(Ok(tls)) => return Ok(Some((Box::new(tls), true))),
+                    _ => continue,
+                }
+            }
+            return Ok(Some((
+                Box::new(socket),
+                proxy.is_some_and(|p| p.scheme() == "http"),
+            )));
+        }
+        Ok(None)
+    }
+
+    fn authorization(&self, headers: &mut Vec<u8>) -> io::Result<()> {
+        if let (Some(user), Some(secret)) = (&self.settings.user, &self.settings.secret) {
+            let value = STANDARD.encode(format!("{user}:{secret}"));
+            write!(headers, "Proxy-Authorization: Basic {value}\r\n")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn open_origin(self: &Arc<Self>, url: &Url) -> io::Result<Stream> {
+        let host = url.host_str().ok_or_else(invalid)?;
+        let port = url.port_or_known_default().ok_or_else(invalid)?;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, http) = self.dial(url).await?.ok_or_else(invalid)?;
+        if http {
+            let target = self
+                .resolver
+                .mapped(host.trim_matches(['[', ']']))
+                .map(|ip| std::net::SocketAddr::new(ip, port).to_string())
+                .unwrap_or_else(|| format!("{host}:{port}"));
+            let mut request =
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n").into_bytes();
+            self.authorization(&mut request)?;
+            request.extend_from_slice(b"\r\n");
+            let data = timeout(Duration::from_secs(20), async {
+                socket.write_all(&request).await?;
+                socket.flush().await?;
+                let mut data = Vec::new();
+                while data.len() < 32768 && !data.ends_with(b"\r\n\r\n") {
+                    data.push(socket.read_u8().await?);
+                }
+                Ok::<_, io::Error>(data)
+            })
+            .await??;
+            let mut headers = [httparse::EMPTY_HEADER; 128];
+            let mut response = httparse::Response::new(&mut headers);
+            if !response.parse(&data).map_err(|_| invalid())?.is_complete()
+                || response.code != Some(200)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(socket)
+    }
+
+    fn handle(
+        self: &Arc<Self>,
+        mut browser: TcpStream,
+        runtime: &tokio::runtime::Runtime,
+    ) -> io::Result<()> {
         browser.set_read_timeout(Some(Duration::from_secs(30)))?;
         let mut buf = [0u8; 65536];
         let mut used = 0;
@@ -241,7 +402,7 @@ impl Router {
             Url::parse(target)
         }
         .map_err(|_| invalid())?;
-        if !matches!(url.scheme(), "http" | "https" | "ws")
+        if !(tunnel && url.scheme() == "https" || !tunnel && matches!(url.scheme(), "http" | "ws"))
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
@@ -256,40 +417,28 @@ impl Router {
                 b"HTTP/1.1 403 Blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
         }
-        let mut selected = None;
-        let mapped = self.resolver.mapped(host);
-        let destination = mapped.map(|ip| ip.to_string());
-        let destination = destination.as_deref().unwrap_or(host);
-        for proxy in self.choices(&url, host)? {
-            let connected = match &proxy {
-                Some(p) => connect(
-                    p.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']),
-                    p.port_or_known_default().ok_or_else(invalid)?,
-                ),
-                None => match self.resolver.lookup(host,Duration::from_secs(4)) {
-                    Ok(Some(ips)) => ips.into_iter().take(4)
-                        .find_map(|ip| connect(&ip.to_string(),port).ok())
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
-                    Ok(None) => connect(host,port),
-                    Err(e) => Err(e),
-                },
-            };
-            let Ok(mut stream) = connected else {
-                continue;
-            };
-            if proxy.as_ref().is_some_and(|p| p.scheme() == "socks5")
-                && socks(&mut stream, destination, port, &self.settings).is_err()
-            {
-                continue;
+        if let Some(transport) = &self.transport {
+            if tunnel && transport.handles(&url) {
+                if size != used {
+                    return Err(invalid());
+                }
+                return transport.serve(self.clone(), browser, url);
             }
-            selected = Some((stream, proxy.is_some_and(|p| p.scheme() == "http")));
-            break;
+            if !tunnel && method == "GET" && url.scheme() == "http" && size == used {
+                if let Some(response) = transport.plain(&url, request.headers) {
+                    browser.write_all(&response)?;
+                    return Ok(());
+                }
+            }
         }
+        let mapped = self.resolver.mapped(host);
+        let selected = runtime.block_on(self.dial(&url))?;
         let Some((mut upstream, http)) = selected else {
             return browser.write_all(
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
         };
+        let mut outbound = Vec::new();
         if tunnel && !http {
             browser.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         } else {
@@ -309,7 +458,7 @@ impl Router {
             } else {
                 &url[url::Position::BeforePath..]
             };
-            write!(upstream, "{method} {path} HTTP/1.1\r\n")?;
+            write!(outbound, "{method} {path} HTTP/1.1\r\n")?;
             let mut upgrade = false;
             for header in request.headers.iter() {
                 match header.name.to_ascii_lowercase().as_str() {
@@ -319,38 +468,34 @@ impl Router {
                     "upgrade" => upgrade = true,
                     _ => (),
                 }
-                write!(upstream, "{}: ", header.name)?;
-                upstream.write_all(header.value)?;
-                upstream.write_all(b"\r\n")?;
+                write!(outbound, "{}: ", header.name)?;
+                outbound.write_all(header.value)?;
+                outbound.write_all(b"\r\n")?;
             }
             if http {
-                if let (Some(user), Some(secret)) = (&self.settings.user, &self.settings.secret) {
-                    let value = STANDARD.encode(format!("{user}:{secret}"));
-                    write!(upstream, "Proxy-Authorization: Basic {value}\r\n")?;
-                }
+                self.authorization(&mut outbound)?;
             }
             if upgrade {
-                upstream.write_all(b"Connection: Upgrade\r\n")?
+                outbound.write_all(b"Connection: Upgrade\r\n")?
             } else if !tunnel {
-                upstream.write_all(b"Connection: close\r\n")?
+                outbound.write_all(b"Connection: close\r\n")?
             }
-            upstream.write_all(b"\r\n")?;
+            outbound.write_all(b"\r\n")?;
         }
-        upstream.write_all(&buf[size..used])?;
+        outbound.extend_from_slice(&buf[size..used]);
         browser.set_read_timeout(None)?;
-        upstream.set_read_timeout(None)?;
-        let mut from = browser.try_clone()?;
-        let mut to = upstream.try_clone()?;
-        let upload = thread::spawn(move || {
-            let result = io::copy(&mut from, &mut to);
-            let _ = to.shutdown(Shutdown::Write);
-            result
-        });
-        let result = io::copy(&mut upstream, &mut browser);
-        let _ = browser.shutdown(Shutdown::Both);
-        let _ = upstream.shutdown(Shutdown::Both);
-        let _ = upload.join();
-        result.map(|_| ())
+        browser.set_nonblocking(true)?;
+        runtime.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let mut client = Socket::from_std(browser)?;
+            timeout(Duration::from_secs(30), async {
+                upstream.write_all(&outbound).await?;
+                upstream.flush().await
+            })
+            .await??;
+            tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+            Ok(())
+        })
     }
 }
 
@@ -425,8 +570,32 @@ fn socks(socket: &mut TcpStream, host: &str, port: u16, config: &Settings) -> io
 }
 
 pub fn start(project: &mut super::Project) -> Result<(), Box<dyn std::error::Error>> {
+    start_browser(project, None)
+}
+
+pub fn start_browser(
+    project: &mut super::Project,
+    transport: Option<Arc<super::web_transport::Transport>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let settings = project.routing.take().unwrap_or_default();
+    if project.proxy.as_ref().is_some_and(|url| !valid_proxy(url)) {
+        return Err("Invalid project proxy".into());
+    }
+    let proxy_tls = if settings.pac.is_some()
+        || project
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.scheme() == "https")
+    {
+        let mut config = super::web_transport::client_tls(&project.page["network"])?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Some(TlsConnector::from(Arc::new(config)))
+    } else {
+        None
+    };
     let mut router = Router {
+        proxy_tls,
+        transport,
         resolver: Arc::new(super::resolver::Resolver::new(project)?),
         settings,
         proxy: project.proxy.take(),
@@ -483,11 +652,23 @@ pub fn start(project: &mut super::Project) -> Result<(), Box<dyn std::error::Err
             }
         }
     }
-    if router.proxy.is_none() && router.script.is_none() && router.deny.is_empty() && !router.resolver.required(project.gecko) {
+    if !project.mac_network
+        && router.transport.is_none()
+        && router.proxy.is_none()
+        && router.script.is_none()
+        && router.deny.is_empty()
+        && !router.resolver.required(project.gecko)
+    {
         return Ok(());
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     project.proxy = Some(Url::parse(&format!("http://{}", listener.local_addr()?))?);
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?,
+    );
     let router = Arc::new(router);
     let count = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
@@ -496,10 +677,11 @@ pub fn start(project: &mut super::Project) -> Result<(), Box<dyn std::error::Err
                 count.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
+            let runtime = runtime.clone();
             let live = count.clone();
             let router = router.clone();
             thread::spawn(move || {
-                if let Err(e) = router.handle(stream) {
+                if let Err(e) = router.handle(stream, &runtime) {
                     eprintln!("Proxy request failed: {:?}", e.kind())
                 }
                 live.fetch_sub(1, Ordering::Relaxed);

@@ -29,3 +29,4 @@ def write_release(templates, version, dest, assets=None):
         (assets / "templates.json").write_text(manifest)
         for target in TARGETS:
             (assets / (target + ".gz")).unlink(missing_ok=True)
+            (assets / (target + ".bsdiff")).unlink(missing_ok=True)

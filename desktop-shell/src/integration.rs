@@ -15,6 +15,7 @@ struct Document {
 
 pub struct Exchange {
     token:String,
+    pack:Option<Arc<super::static_pack::Pack>>,
     google:Option<google::Client>,
     pub notifications:Arc<super::push::Hub>,
     extensions:Vec<String>,
@@ -22,12 +23,12 @@ pub struct Exchange {
 }
 
 impl Exchange {
-    pub fn prepare(project:&mut Project) -> Result<Arc<Self>,Box<dyn Error>> {
+    pub fn prepare(project:&mut Project,pack:Option<Arc<super::static_pack::Pack>>) -> Result<Arc<Self>,Box<dyn Error>> {
         let extensions:Vec<String> = project.page["desktop"]["inbox"]["extensions"].as_array()
             .into_iter().flatten().filter_map(Value::as_str)
             .filter(|s| !s.is_empty() && s.len()<=24 && s.bytes().all(|c|c.is_ascii_alphanumeric())).map(str::to_owned).collect();
         let token = project.page["desktopKey"].as_str().unwrap_or_default().to_string();
-        let exchange = Arc::new(Self { token,extensions,notifications:Arc::new(super::push::Hub::new(project)),google:project.google.take(),queue:Mutex::default() });
+        let exchange = Arc::new(Self { token,pack,extensions,notifications:Arc::new(super::push::Hub::new(project)),google:project.google.take(),queue:Mutex::default() });
         if !exchange.extensions.is_empty() {
             if let Err(e) = register(project,&exchange.extensions) { eprintln!("File association: {e}"); }
             for path in std::env::args_os().skip(1).take(10) {
@@ -38,7 +39,7 @@ impl Exchange {
         Ok(exchange)
     }
 
-    pub fn enabled(&self) -> bool { self.google.is_some() || self.notifications.enabled || !self.extensions.is_empty() }
+    pub fn enabled(&self) -> bool { self.pack.is_some() || self.google.is_some() || self.notifications.enabled || !self.extensions.is_empty() }
 
     pub fn insert(&self,path:PathBuf) {
         let Some(ext) = path.extension().and_then(|s|s.to_str()) else {return};
@@ -57,6 +58,7 @@ impl Exchange {
 
     fn request(&self,data:Value) -> Result<Value,()> {
         if self.token.is_empty() || data["token"]!=self.token {return Err(());}
+        if data["op"]=="asset" {return self.pack.as_ref().ok_or(())?.read(&data);}
         if self.notifications.enabled {
             if data["op"]=="notificationSettings" {
                 return self.notifications.settings.request(data["source"].as_str().unwrap_or_default(),data["manual"]==true,data["subscription"].as_str().unwrap_or_default())

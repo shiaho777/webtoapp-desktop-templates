@@ -1,6 +1,12 @@
-# Sources for v9.2.0
+# Sources for v9.10.0
 
 The release tag contains the matching WebToApp launcher and archive recipes. The release attachments contain no user project. Runtime packs retain upstream licenses where shipped. Additional notices are in THIRD_PARTY_NOTICES.txt. The repository license only covers original WebToApp contributions.
+
+## Launcher build
+
+The source for these launchers is in `desktop-shell/` at this tag. macOS targets Apple Silicon and macOS 11 or later. Linux targets x86-64 with GTK 3 and WebKitGTK 4.1. Windows uses the x86_64-pc-windows-gnullvm Rust target with LLVM-MinGW. The Windows build uses a local path override of rquickjs-sys 0.14.0 with the x86_64-pc-windows-gnu.rs bindings copied to x86_64-pc-windows-gnullvm.rs.
+
+The following runtime packs, SDKs and compiler archives are unchanged from [v9.2.0](https://github.com/shiaho777/webtoapp-desktop-templates/releases/tag/v9.2.0).
 
 ## Runtimes
 

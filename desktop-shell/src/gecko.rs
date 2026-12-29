@@ -142,6 +142,7 @@ pub fn launch(
     let data = dirs::data_local_dir()
         .ok_or("Missing data folder")?
         .join(&project.identifier);
+    let routed=project.mac_network;
     let ephemeral = project.fresh_session || !project.persist_cookies;
     let temp = ephemeral
         .then(|| tempfile::Builder::new().prefix("wta-").tempdir())
@@ -149,8 +150,17 @@ pub fn launch(
     let profile = temp
         .as_ref()
         .map(|t| t.path().to_owned())
-        .unwrap_or_else(|| data.join("gecko"));
+        .unwrap_or_else(|| {
+            if routed {
+                let network=&project.page["network"];
+                let scope=json!([network["systemTrust"],network["anchors"],network["clientIdentity"].is_array()]);
+                use sha2::{Digest,Sha256};
+                data.join("mac-network").join(hex::encode(Sha256::digest(scope.to_string().as_bytes())))
+            } else {data.join("gecko")}
+        });
     fs::create_dir_all(&profile)?;
+    #[cfg(target_os="macos")]
+    let _trust=if routed {Some(super::mac_network::Trust::open(exe,&profile)?)}else{None};
     let target = match (&project.entry, &project.url) {
         (Some(entry), None) => local_site(root, entry, key, project.page["network"]["isolate"] == true)?,
         (None, Some(address)) => Url::parse(address)?,
@@ -166,17 +176,20 @@ pub fn launch(
         "trusted":project.site_origin.clone().unwrap_or_else(||target.origin().ascii_serialization()),
         "orientation":project.page["desktop"]["bridge"]["orientation"] == true,
         "url": target.as_str(), "name": project.name, "scripts": scripts,
-        "zoom": project.zoom, "fullscreen": project.fullscreen,
+        "zoom": project.zoom, "viewportWidth": super::viewport_width(project), "fullscreen": project.fullscreen,
         "zoomEnabled": project.zoom_enabled, "blockPopups": project.block_popups,
         "downloads": project.downloads, "cleartextHosts": project.cleartext_hosts,
         "privateDownloads":project.private_downloads,
+        "downloadLocation":super::downloads::mode(project),
+        "downloadPreference":super::downloads::preference(project),
+        "downloadLabels":project.page["network"]["downloadLabels"],
         "menuKey": project.page["menuKey"],
         "desktopKey": project.page["desktopKey"],
         "recovery": project.page["recovery"],
         "back": project.page["desktop"]["back"],
         "local": project.entry.is_some(), "background": project.background
     });
-    let shared = super::storage::shared_downloads(project);
+    let shared = super::downloads::mode(project) == "LEGACY" && super::storage::shared_downloads(project);
     let download_dir = if shared { super::storage::downloads(project)? } else { data.join("Downloads") };
     let mut prefs = json!({
         "toolkit.defaultChromeURI": "chrome://webtoapp/content/main.xhtml",
@@ -187,11 +200,11 @@ pub fn launch(
         "dom.disable_open_during_load": project.block_popups,
         "dom.storage.enabled": project.dom_storage,
         "javascript.enabled": project.java_script,
-        "browser.download.useDownloadDir": true,
+        "browser.download.useDownloadDir": !matches!(super::downloads::mode(project), "ASK" | "CUSTOM"),
         "browser.download.folderList": if project.private_downloads || shared {2} else {1},
         "browser.download.dir": download_dir,
         "browser.shell.checkDefaultBrowser": false,
-        "media.autoplay.default": if project.autoplay {0} else {1},
+        "media.autoplay.default": if project.autoplay {0} else {5},
         "network.proxy.type": 5,
         "network.proxy.no_proxies_on": "localhost, 127.0.0.1, ::1",
         "browser.sessionstore.resume_from_crash": false,
@@ -243,6 +256,23 @@ pub fn launch(
             prefs[format!("network.proxy.{protocol}_port")] = json!(port);
         }
     }
+    if routed {
+        let proxy=project.proxy.as_ref().ok_or("Missing project proxy")?;
+        if proxy.scheme()!="http" || proxy.host_str()!=Some("127.0.0.1") || proxy.port().is_none() {
+            return Err("Invalid project proxy".into());
+        }
+        prefs["network.proxy.failover_direct"]=json!(false);
+        prefs["network.proxy.share_proxy_settings"]=json!(false);
+        prefs["network.http.http3.enable"]=json!(false);
+        prefs["network.http.altsvc.enabled"]=json!(false);
+        prefs["network.trr.mode"]=json!(5);
+        prefs["network.dns.disablePrefetchFromHTTPS"]=json!(true);
+        prefs["network.predictor.enabled"]=json!(false);
+        prefs["network.predictor.enable-prefetch"]=json!(false);
+        prefs["network.http.http2.websockets"]=json!(false);
+        prefs["media.peerconnection.ice.proxy_only_if_behind_proxy"]=json!(true);
+        prefs["security.default_personal_cert"]=json!("Ask Every Time");
+    }
     let mut source = String::new();
     for (key, value) in prefs.as_object().unwrap() {
         if *value != Value::Null {
@@ -262,14 +292,25 @@ pub fn launch(
         .arg(&profile);
     #[cfg(target_os = "windows")]
     command.arg("-wait-for-browser");
-    let mut child = super::storage::spawn(&mut command,project,"gecko",&data)?;
+    let dialog=routed && network["clientIdentity"].is_array();
     #[cfg(target_os="macos")]
-    let mut events = if exchange.enabled() {
+    let mut events = if exchange.enabled() || dialog {
+        use super::client_identity;
         let mut ctx = tauri::generate_context!();
         ctx.config_mut().identifier = project.identifier.clone();
-        Some(tauri::Builder::default().build(ctx)?)
+        ctx.config_mut().product_name = Some(project.name.clone());
+        ctx.set_assets(Box::new(client_identity::Blank));
+        let labels=network["clientIdentity"].clone();
+        let app=tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![client_identity::choose_client_identity,client_identity::list_client_identities,client_identity::choose_system_identity])
+            .setup(move |app| {
+                if dialog { client_identity::register(app,&labels)?; }
+                Ok(())
+            }).build(ctx)?;
+        Some(app)
     } else { None };
-    let monitor = background || cfg!(target_os="macos") && exchange.enabled();
+    let mut child = super::storage::spawn(&mut command,project,"gecko",&data)?;
+    let monitor = background || cfg!(target_os="macos") && (exchange.enabled() || dialog);
     let status = if monitor {
         let mut previous = None;
         loop {
