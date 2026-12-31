@@ -1,4 +1,4 @@
-# Sources for v9.10.0
+# Sources for v9.11.0
 
 The release tag contains the matching WebToApp launcher and archive recipes. The release attachments contain no user project. Runtime packs retain upstream licenses where shipped. Additional notices are in THIRD_PARTY_NOTICES.txt. The repository license only covers original WebToApp contributions.
 

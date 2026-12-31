@@ -2,9 +2,9 @@
 
 WebToApp downloads a launcher for the selected desktop target when you export on Android. It adds a runtime only when the project needs it. Your project stays on the device. No repository, CI account or manual runtime installation is needed for this step.
 
-## Release v9.10.0
+## Release v9.11.0
 
-The [release assets](https://github.com/shiaho777/webtoapp-desktop-templates/releases/tag/v9.10.0) are for WebToApp builds with the matching schema 9 manifest. The launcher files need project-specific data from the builder and cannot run standalone.
+The [release assets](https://github.com/shiaho777/webtoapp-desktop-templates/releases/tag/v9.11.0) are for WebToApp builds with the matching schema 9 manifest. The launcher files need project-specific data from the builder and cannot run standalone.
 
 | Target | Default engine | Launcher contents after gzip decompression |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Build the launcher on each target with Rust, Tauri prerequisites and `scripts/de
 For a launcher-only update, place the three binaries and the Windows companion files in the input directory. Use the v9.2.0 manifest as the runtime base. Run the following command from the repository root.
 
 ```sh
-python3 scripts/desktop/launcher-update.py build/desktop/templates path/to/runtime-base build/desktop/dist v9.10.0
+python3 scripts/desktop/launcher-update.py build/desktop/templates path/to/runtime-base build/desktop/dist v9.11.0
 ```
 
 The portable runtime recipes and package version lists live in `scripts/desktop/portable/`. The Gecko downloads use Mozilla release-branch add-on development artifacts. The SDK generator takes matching target headers, import libraries and system libraries. Its manifest binds each SDK to the exact runtime SHA-256. The Android host supplies the executable musl loader. See `scripts/desktop/prepare-sdk.py`, `scripts/desktop/portable-llvm.py` and `scripts/desktop/pack-templates.py` for the input layout and archive formats.
